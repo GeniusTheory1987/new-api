@@ -166,20 +166,40 @@ func GetChannel(
 	retry int,
 	filters []dto.ChannelFilter,
 ) (*Channel, error) {
+	channel, _, err := GetChannelWithFilter(group, model, retry, filters)
+	return channel, err
+}
+
+// GetChannelWithFilter is GetChannel and additionally reports the filter kind
+// that eliminated every enabled candidate, so callers can distinguish an
+// unsupported request path from a model without any available channel.
+func GetChannelWithFilter(
+	group string,
+	model string,
+	retry int,
+	filters []dto.ChannelFilter,
+) (*Channel, dto.ChannelFilterKind, error) {
 	var abilities []Ability
 	err := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).Order("priority DESC, weight DESC").Find(&abilities).Error
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	abilities = filterAbilitiesByConstraints(abilities, model, filters)
+	abilities, emptiedBy := filterAbilitiesByConstraintsWithKind(abilities, model, filters)
 	// Like the memory cache, retry with the routing name (for example without
 	// @ modifiers) when no channel serves the exact name.
 	if normalized := ratio_setting.RoutingMatchModelName(model); len(abilities) == 0 && normalized != "" && normalized != model {
-		err = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, normalized, true).Order("priority DESC, weight DESC").Find(&abilities).Error
+		var normalizedAbilities []Ability
+		err = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, normalized, true).Order("priority DESC, weight DESC").Find(&normalizedAbilities).Error
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
-		abilities = filterAbilitiesByConstraints(abilities, model, filters)
+		if len(normalizedAbilities) > 0 {
+			kept, normalizedEmptiedBy := filterAbilitiesByConstraintsWithKind(normalizedAbilities, model, filters)
+			abilities = kept
+			if len(kept) > 0 || normalizedEmptiedBy != "" {
+				emptiedBy = normalizedEmptiedBy
+			}
+		}
 	}
 	if len(abilities) > 0 {
 		priorities := make([]int64, 0)
@@ -221,18 +241,26 @@ func GetChannel(
 			}
 		}
 	} else {
-		return nil, nil
+		return nil, emptiedBy, nil
 	}
 	err = DB.First(&channel, "id = ?", channel.Id).Error
-	return &channel, err
+	if err != nil {
+		return nil, "", err
+	}
+	return &channel, "", nil
 }
 
 // filterAbilitiesByConstraints applies the same ChannelSatisfiesFilters
 // predicate used by the memory-cache path. A failed channel lookup fails
 // closed when a task-plugin identity is required and fails open otherwise.
 func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters []dto.ChannelFilter) []Ability {
+	filtered, _ := filterAbilitiesByConstraintsWithKind(abilities, modelName, filters)
+	return filtered
+}
+
+func filterAbilitiesByConstraintsWithKind(abilities []Ability, modelName string, filters []dto.ChannelFilter) ([]Ability, dto.ChannelFilterKind) {
 	if len(abilities) == 0 {
-		return nil
+		return nil, ""
 	}
 
 	channelIds := make([]int, 0, len(abilities))
@@ -248,9 +276,9 @@ func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters
 	var channels []*Channel
 	if err := DB.Where("id IN ?", channelIds).Find(&channels).Error; err != nil {
 		if identityFilterRequiresKey(filters) {
-			return nil
+			return nil, ""
 		}
-		return abilities
+		return abilities, ""
 	}
 
 	channelsByID := make(map[int]*Channel, len(channels))
@@ -258,14 +286,27 @@ func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters
 		channelsByID[channel.Id] = channel
 	}
 
-	filtered := make([]Ability, 0, len(abilities))
-	for _, ability := range abilities {
-		channel := channelsByID[ability.ChannelId]
-		if ok, _ := ChannelSatisfiesFilters(channel, modelName, filters); ok {
-			filtered = append(filtered, ability)
+	// Mirror filterCandidateIDs: apply one filter kind at a time so an empty
+	// result carries the kind that eliminated the remaining candidates.
+	kept := abilities
+	for _, kind := range filterEvalOrder {
+		kindFilters := filtersByKind(filters, kind)
+		if len(kindFilters) == 0 {
+			continue
 		}
+		next := make([]Ability, 0, len(kept))
+		for _, ability := range kept {
+			channel := channelsByID[ability.ChannelId]
+			if candidatePassesKindFilters(channel, channel != nil, modelName, kind, kindFilters) {
+				next = append(next, ability)
+			}
+		}
+		if len(kept) > 0 && len(next) == 0 {
+			return next, kind
+		}
+		kept = next
 	}
-	return filtered
+	return kept, ""
 }
 
 func identityFilterRequiresKey(filters []dto.ChannelFilter) bool {

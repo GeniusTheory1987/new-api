@@ -2,10 +2,18 @@ package service
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -208,4 +216,85 @@ export function parseTaskResult() { return {}; }
 	require.Len(t, filters, 1)
 	assert.Equal(t, "route-alpha", filters[0].TaskPluginKey)
 	assert.Equal(t, []string{"route-alpha", "route-beta"}, filters[0].TaskPluginKeys)
+}
+
+func createAdvancedCustomSelectChannel(t *testing.T, id int, group, modelName string, enabled bool, routePath string) {
+	t.Helper()
+	status := common.ChannelStatusManuallyDisabled
+	if enabled {
+		status = common.ChannelStatusEnabled
+	}
+	channel := &model.Channel{
+		Id:     id,
+		Type:   constant.ChannelTypeAdvancedCustom,
+		Key:    fmt.Sprintf("ac-key-%d", id),
+		Status: status,
+		Name:   fmt.Sprintf("advanced-custom-%d", id),
+		Models: modelName,
+		Group:  group,
+	}
+	channel.SetOtherSettings(kitdto.ChannelOtherSettings{
+		AdvancedCustom: &kitdto.AdvancedCustomConfig{
+			Routes: []kitdto.AdvancedCustomRoute{{
+				IncomingPath: routePath,
+				Models:       []string{modelName},
+			}},
+		},
+	})
+	require.NoError(t, model.DB.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(model.DB))
+}
+
+func TestSelectChannelForRequestReturns404WhenRequestPathFiltersAllAdvancedCustomChannels(t *testing.T) {
+	db := setupChannelSelectAutoGroupsTest(t)
+	_ = db
+	// The SQLite helper replaces model.DB without running InitDB, so initialize
+	// the dialect-quoted column names the ability query relies on.
+	previousLogDB, previousLogType := model.LOG_DB, common.LogDatabaseType()
+	require.NoError(t, model.InitLogDB())
+	t.Cleanup(func() {
+		model.LOG_DB = previousLogDB
+		common.SetLogDatabaseType(previousLogType)
+	})
+	const enabledModel = "path-filter-model"
+	const disabledModel = "disabled-only-model"
+	createAdvancedCustomSelectChannel(t, 2401, "default", enabledModel, true, "/v1/chat/completions")
+	createAdvancedCustomSelectChannel(t, 2402, "default", disabledModel, false, "/v1/chat/completions")
+
+	path := "/v1beta/models/" + enabledModel + ":streamGenerateContent"
+	for _, memoryCache := range []bool{true, false} {
+		t.Run(fmt.Sprintf("memory_cache=%t", memoryCache), func(t *testing.T) {
+			common.MemoryCacheEnabled = memoryCache
+			model.InitChannelCache()
+
+			gin.SetMode(gin.TestMode)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, path, nil)
+			GetChannelConstraints(c).AddFilter(dto.ChannelFilter{Kind: dto.FilterRequestPath, RequestPath: path})
+			retry := 0
+			selected, _, selectErr := SelectChannelForRequest(c, enabledModel, &RetryParam{
+				Ctx: c, TokenGroup: "default", ModelName: enabledModel, RequestPath: path, Retry: &retry,
+			})
+			require.Nil(t, selected)
+			require.NotNil(t, selectErr)
+			assert.Equal(t, http.StatusNotFound, selectErr.StatusCode)
+			assert.Equal(t, types.ErrorCodeModelNotFound, selectErr.Code)
+			lower := strings.ToLower(selectErr.Message)
+			assert.Contains(t, lower, "no channel")
+			assert.Contains(t, lower, "request path")
+
+			// A model whose channels are all disabled must keep 503.
+			c2, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c2.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			GetChannelConstraints(c2).AddFilter(dto.ChannelFilter{Kind: dto.FilterRequestPath, RequestPath: "/v1/chat/completions"})
+			retry2 := 0
+			selected2, _, selectErr2 := SelectChannelForRequest(c2, disabledModel, &RetryParam{
+				Ctx: c2, TokenGroup: "default", ModelName: disabledModel, RequestPath: "/v1/chat/completions", Retry: &retry2,
+			})
+			require.Nil(t, selected2)
+			require.NotNil(t, selectErr2)
+			assert.Equal(t, http.StatusServiceUnavailable, selectErr2.StatusCode)
+			assert.Equal(t, types.ErrorCodeModelNotFound, selectErr2.Code)
+		})
+	}
 }

@@ -126,32 +126,50 @@ func GetRandomSatisfiedChannel(
 	retry int,
 	filters []dto.ChannelFilter,
 ) (*Channel, error) {
+	channel, _, err := GetRandomSatisfiedChannelWithFilter(group, model, retry, filters)
+	return channel, err
+}
+
+// GetRandomSatisfiedChannelWithFilter is GetRandomSatisfiedChannel and
+// additionally reports the filter kind that eliminated every candidate, so
+// callers can distinguish a request path rejected by all channels from a model
+// with no channel.
+func GetRandomSatisfiedChannelWithFilter(
+	group string,
+	model string,
+	retry int,
+	filters []dto.ChannelFilter,
+) (*Channel, dto.ChannelFilterKind, error) {
 	// if memory cache is disabled, get channel directly from database
 	if !common.MemoryCacheEnabled {
-		return GetChannel(group, model, retry, filters)
+		return GetChannelWithFilter(group, model, retry, filters)
 	}
 
 	channelSyncLock.RLock()
 	defer channelSyncLock.RUnlock()
 
 	// First, try to find channels with the exact model name.
-	channels, _ := filterCandidateIDs(group2model2channels[group][model], model, filters)
+	channels, emptiedBy := filterCandidateIDs(group2model2channels[group][model], model, filters)
 
 	// If no channels found, try to find channels with the normalized model name.
 	if len(channels) == 0 {
 		normalizedModel := ratio_setting.RoutingMatchModelName(model)
-		channels, _ = filterCandidateIDs(group2model2channels[group][normalizedModel], model, filters)
+		normalizedIDs := group2model2channels[group][normalizedModel]
+		normalizedChannels, normalizedEmptiedBy := filterCandidateIDs(normalizedIDs, model, filters)
+		if len(normalizedIDs) > 0 && (len(normalizedChannels) > 0 || normalizedEmptiedBy != "") {
+			channels, emptiedBy = normalizedChannels, normalizedEmptiedBy
+		}
 	}
 
 	if len(channels) == 0 {
-		return nil, nil
+		return nil, emptiedBy, nil
 	}
 
 	if len(channels) == 1 {
 		if channel, ok := channelsIDM[channels[0]]; ok {
-			return channel, nil
+			return channel, "", nil
 		}
-		return nil, fmt.Errorf("database consistency error: channel #%d does not exist, please contact the administrator", channels[0])
+		return nil, "", fmt.Errorf("database consistency error: channel #%d does not exist, please contact the administrator", channels[0])
 	}
 
 	uniquePriorities := make(map[int]bool)
@@ -159,7 +177,7 @@ func GetRandomSatisfiedChannel(
 		if channel, ok := channelsIDM[channelId]; ok {
 			uniquePriorities[int(channel.GetPriority())] = true
 		} else {
-			return nil, fmt.Errorf("database consistency error: channel #%d does not exist, please contact the administrator", channelId)
+			return nil, "", fmt.Errorf("database consistency error: channel #%d does not exist, please contact the administrator", channelId)
 		}
 	}
 	var sortedUniquePriorities []int
@@ -181,15 +199,19 @@ func GetRandomSatisfiedChannel(
 				targetChannels = append(targetChannels, channel)
 			}
 		} else {
-			return nil, fmt.Errorf("database consistency error: channel #%d does not exist, please contact the administrator", channelId)
+			return nil, "", fmt.Errorf("database consistency error: channel #%d does not exist, please contact the administrator", channelId)
 		}
 	}
 
 	if len(targetChannels) == 0 {
-		return nil, errors.New(fmt.Sprintf("no channel found, group: %s, model: %s, priority: %d", group, model, targetPriority))
+		return nil, "", errors.New(fmt.Sprintf("no channel found, group: %s, model: %s, priority: %d", group, model, targetPriority))
 	}
 
-	return PickWeightedChannel(targetChannels)
+	channel, err := PickWeightedChannel(targetChannels)
+	if err != nil {
+		return nil, "", err
+	}
+	return channel, "", nil
 }
 
 // PickWeightedChannel selects among channels at the same priority. A set
