@@ -1,9 +1,11 @@
 package openai
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -48,7 +50,9 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	for _, output := range responsesResponse.Output {
 		switch output.Type {
 		case dto.BuildInCallWebSearchCall:
-			info.CountBillableToolCall(dto.BuildInCallWebSearchCall, "")
+			if isBillableResponsesWebSearchCall(output) {
+				info.CountBillableToolCall(dto.BuildInCallWebSearchCall, "")
+			}
 		case dto.BuildInCallFileSearchCall:
 			info.CountBillableToolCall(dto.BuildInCallFileSearchCall, "")
 		case dto.BuildInCallFunctionCall:
@@ -102,6 +106,24 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	info.StreamStatus.RequireTerminal()
 	return accumulator.Finish(), nil
+}
+
+// isBillableResponsesWebSearchCall reports whether a web_search_call output
+// item should be billed as a paid web_search call. Legacy items without an
+// action keep counting; when an action is present, only real search actions
+// bill, so open_page/find/find_in_page and malformed actions do not.
+func isBillableResponsesWebSearchCall(output dto.ResponsesOutput) bool {
+	actionPayload := bytes.TrimSpace(output.Action)
+	if len(actionPayload) == 0 {
+		return true
+	}
+	var action struct {
+		Type string `json:"type"`
+	}
+	if err := common.Unmarshal(actionPayload, &action); err != nil {
+		return false
+	}
+	return strings.TrimSpace(action.Type) == "search"
 }
 
 func rewriteSGLangResponsesCreatedAt(info *relaycommon.RelayInfo, payload []byte, path string, createdAt dto.IntValue) []byte {
