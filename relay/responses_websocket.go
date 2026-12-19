@@ -462,7 +462,6 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				ConsumeResponsesQuota(c, info, accumulator.Finish())
 				return nil
 			}
-			info.SetFirstResponseTime()
 			var event struct {
 				dto.ResponsesStreamResponse
 				StreamID string `json:"stream_id"`
@@ -534,6 +533,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					}
 					return rejected
 				}
+				responsesWSMarkFirstResponse(info, event.Type, &event.ResponsesStreamResponse)
 				if strings.HasPrefix(event.Type, "response.") {
 					if !accepted {
 						// Like HTTP, bind the session only once upstream accepted the request.
@@ -617,6 +617,88 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			return nil
 		}
 	}
+}
+
+// responsesWSMarkFirstResponse records the first-response time on the first
+// content-bearing upstream event. Metadata and control frames (for example
+// codex.rate_limits, response.created, or response.in_progress) must not lock
+// first-token timing before any generated output arrives.
+func responsesWSMarkFirstResponse(info *relaycommon.RelayInfo, eventType string, event *dto.ResponsesStreamResponse) {
+	if info == nil || !info.IsFirstResponsePending() || !responsesWSEventHasContent(eventType, event) {
+		return
+	}
+	info.SetFirstResponseTime()
+}
+
+// responsesWSEventHasContent reports whether an upstream Responses WebSocket
+// event carries generated output rather than only metadata or control frames.
+func responsesWSEventHasContent(eventType string, event *dto.ResponsesStreamResponse) bool {
+	switch {
+	case strings.HasSuffix(eventType, ".delta"):
+		return true
+	case eventType == dto.ResponsesOutputTypeItemAdded || eventType == dto.ResponsesOutputTypeItemDone:
+		return event != nil && responsesWSOutputItemHasContent(event.Item)
+	case eventType == "response.output_text.done",
+		eventType == "response.reasoning_summary_text.done",
+		eventType == "response.reasoning_text.done",
+		eventType == "response.function_call_arguments.done",
+		eventType == "response.custom_tool_call_input.done",
+		eventType == "response.refusal.done",
+		eventType == "response.audio.done",
+		eventType == "response.audio.transcript.done",
+		eventType == "response.code_interpreter_call_code.done",
+		eventType == "response.mcp_call_arguments.done",
+		eventType == "response.image_generation_call.partial_image":
+		return true
+	case eventType == "response.completed",
+		eventType == "response.done",
+		eventType == "response.incomplete",
+		eventType == "response.failed",
+		eventType == "response.cancelled",
+		eventType == "response.canceled":
+		if event == nil || event.Response == nil {
+			return false
+		}
+		for i := range event.Response.Output {
+			if responsesWSOutputItemHasContent(&event.Response.Output[i]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func responsesWSOutputItemHasContent(item *dto.ResponsesOutput) bool {
+	if item == nil {
+		return false
+	}
+	for _, part := range item.Content {
+		if part.Text != "" || len(part.Annotations) > 0 {
+			return true
+		}
+	}
+	for _, part := range item.Summary {
+		if part.Text != "" {
+			return true
+		}
+	}
+	return item.Result != "" ||
+		responsesWSRawHasValue(item.Arguments) ||
+		responsesWSRawHasValue(item.Input) ||
+		responsesWSRawHasValue(item.Output) ||
+		responsesWSRawHasValue(item.Outputs) ||
+		responsesWSRawHasValue(item.Code)
+}
+
+func responsesWSRawHasValue(raw []byte) bool {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) || bytes.Equal(b, []byte(`""`)) {
+		return false
+	}
+	if len(b) >= 2 && ((b[0] == '[' && b[len(b)-1] == ']') || (b[0] == '{' && b[len(b)-1] == '}')) {
+		return len(bytes.TrimSpace(b[1:len(b)-1])) > 0
+	}
+	return true
 }
 
 // A single generation is active, but a cancel can fail independently. Correlate
