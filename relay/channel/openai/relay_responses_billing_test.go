@@ -272,6 +272,120 @@ func TestOaiResponsesHandlerCountsOutputCallsNotDeclarations(t *testing.T) {
 	assert.NotContains(t, info.ResponsesUsageInfo.BuiltInTools, "unpriced_fn")
 }
 
+func TestOaiResponsesHandlerBillsOnlySearchWebSearchActions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	operation_setting.SetToolPriceForTest("priced_fn", 5.0)
+	t.Cleanup(func() {
+		operation_setting.DeleteToolPriceForTest("priced_fn")
+	})
+
+	const (
+		searchAction     = `{"type":"search","query":"go"}`
+		openPageAction   = `{"type":"open_page","url":"https://go.dev"}`
+		findAction       = `{"type":"find","url":"https://go.dev","pattern":"go"}`
+		findInPageAction = `{"type":"find_in_page","url":"https://go.dev","pattern":"go"}`
+	)
+
+	tests := []struct {
+		name               string
+		output             []dto.ResponsesOutput
+		wantWebSearchCalls int
+		wantFileSearch     int
+		wantPricedFunction int
+	}{
+		{
+			name: "mixed search and open_page actions",
+			output: []dto.ResponsesOutput{
+				{Type: dto.BuildInCallWebSearchCall, Action: []byte(searchAction)},
+				{Type: dto.BuildInCallWebSearchCall, Action: []byte(openPageAction)},
+				{Type: dto.BuildInCallWebSearchCall, Action: []byte(openPageAction)},
+				{Type: dto.BuildInCallFileSearchCall},
+				{Type: dto.BuildInCallFunctionCall, Name: "priced_fn"},
+				{Type: "message", Role: "assistant"},
+			},
+			wantWebSearchCalls: 1,
+			wantFileSearch:     1,
+			wantPricedFunction: 1,
+		},
+		{
+			name: "search actions only",
+			output: []dto.ResponsesOutput{
+				{Type: dto.BuildInCallWebSearchCall, Action: []byte(searchAction)},
+				{Type: dto.BuildInCallWebSearchCall, Action: []byte(searchAction)},
+			},
+			wantWebSearchCalls: 2,
+		},
+		{
+			name: "open_page actions only",
+			output: []dto.ResponsesOutput{
+				{Type: dto.BuildInCallWebSearchCall, Action: []byte(openPageAction)},
+				{Type: dto.BuildInCallWebSearchCall, Action: []byte(openPageAction)},
+			},
+			wantWebSearchCalls: 0,
+		},
+		{
+			name: "non-search and malformed actions",
+			output: []dto.ResponsesOutput{
+				{Type: dto.BuildInCallWebSearchCall, Action: []byte(findAction)},
+				{Type: dto.BuildInCallWebSearchCall, Action: []byte(findInPageAction)},
+				{Type: dto.BuildInCallWebSearchCall, Action: []byte(`"search"`)},
+				{Type: dto.BuildInCallWebSearchCall, Action: []byte(`{"type":123}`)},
+			},
+			wantWebSearchCalls: 0,
+		},
+		{
+			name: "explicit null action counts as legacy",
+			output: []dto.ResponsesOutput{
+				{Type: dto.BuildInCallWebSearchCall, Action: []byte(`null`)},
+			},
+			wantWebSearchCalls: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := common.Marshal(dto.OpenAIResponsesResponse{
+				Output: tc.output,
+				Usage:  &dto.Usage{InputTokens: 1, OutputTokens: 1, TotalTokens: 2},
+			})
+			require.NoError(t, err)
+
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+
+			info := &relaycommon.RelayInfo{
+				OriginModelName: "gpt-5.1",
+				ChannelMeta:     &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI, UpstreamModelName: "gpt-5.1"},
+				ResponsesUsageInfo: &relaycommon.ResponsesUsageInfo{
+					BuiltInTools: map[string]*relaycommon.BuildInToolInfo{
+						dto.BuildInToolWebSearchPreview: {ToolName: dto.BuildInToolWebSearchPreview, CallCount: 0},
+						dto.BuildInToolFileSearch:       {ToolName: dto.BuildInToolFileSearch, CallCount: 0},
+					},
+				},
+			}
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(body)),
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+			}
+
+			usage, apiErr := OaiResponsesHandler(c, info, resp)
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Equal(t, tc.wantWebSearchCalls, info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolWebSearchPreview].CallCount)
+			assert.Equal(t, tc.wantFileSearch, info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolFileSearch].CallCount)
+			if tc.wantPricedFunction == 0 {
+				assert.NotContains(t, info.ResponsesUsageInfo.BuiltInTools, "priced_fn")
+			} else {
+				require.Contains(t, info.ResponsesUsageInfo.BuiltInTools, "priced_fn")
+				assert.Equal(t, tc.wantPricedFunction, info.ResponsesUsageInfo.BuiltInTools["priced_fn"].CallCount)
+			}
+			assert.Equal(t, body, w.Body.Bytes())
+		})
+	}
+}
+
 func TestOaiResponsesHandlerDeclaredToolsWithoutOutputCountZero(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
