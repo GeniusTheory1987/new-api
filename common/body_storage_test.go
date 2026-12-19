@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/QuantumNous/new-api/constant"
@@ -192,6 +193,77 @@ func TestReusableJSONBodyRequiresOneCompleteValue(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestMemoryStorageCloseReleasesBackingBuffer(t *testing.T) {
+	payload := []byte(`{"model":"test-model","input":"payload"}`)
+	before := GetDiskCacheStats()
+
+	storage := newMemoryStorage(payload)
+	afterCreate := GetDiskCacheStats()
+	require.Equal(t, before.ActiveMemoryBuffers+1, afterCreate.ActiveMemoryBuffers)
+	require.Equal(t, before.CurrentMemoryUsageBytes+int64(len(payload)), afterCreate.CurrentMemoryUsageBytes)
+
+	// Pre-close reads, seeks, and snapshots keep working.
+	data, err := storage.Bytes()
+	require.NoError(t, err)
+	require.Equal(t, payload, data)
+	_, err = storage.Seek(0, io.SeekStart)
+	require.NoError(t, err)
+	readBack, err := io.ReadAll(storage)
+	require.NoError(t, err)
+	require.Equal(t, payload, readBack)
+
+	require.NoError(t, storage.Close())
+	assert.Nil(t, storage.data, "Close must release the backing data slice")
+	assert.Nil(t, storage.reader, "Close must release the reader reference")
+
+	// Closed storage still rejects every accessor with ErrStorageClosed.
+	_, err = storage.Read(make([]byte, 1))
+	assert.ErrorIs(t, err, ErrStorageClosed)
+	_, err = storage.Seek(0, io.SeekStart)
+	assert.ErrorIs(t, err, ErrStorageClosed)
+	_, err = storage.Bytes()
+	assert.ErrorIs(t, err, ErrStorageClosed)
+	_, err = storage.NewReader()
+	assert.ErrorIs(t, err, ErrStorageClosed)
+
+	afterClose := GetDiskCacheStats()
+	require.Equal(t, before.ActiveMemoryBuffers, afterClose.ActiveMemoryBuffers)
+	require.Equal(t, before.CurrentMemoryUsageBytes, afterClose.CurrentMemoryUsageBytes)
+
+	// Repeated Close is idempotent and must not double-decrement the metric.
+	require.NoError(t, storage.Close())
+	require.NoError(t, storage.Close())
+	afterRepeat := GetDiskCacheStats()
+	require.Equal(t, before.ActiveMemoryBuffers, afterRepeat.ActiveMemoryBuffers)
+	require.Equal(t, before.CurrentMemoryUsageBytes, afterRepeat.CurrentMemoryUsageBytes)
+}
+
+func TestMemoryStorageConcurrentCloseIsIdempotent(t *testing.T) {
+	payload := bytes.Repeat([]byte("x"), 1<<10)
+	before := GetDiskCacheStats()
+
+	storage := newMemoryStorage(payload)
+	afterCreate := GetDiskCacheStats()
+	require.Equal(t, before.ActiveMemoryBuffers+1, afterCreate.ActiveMemoryBuffers)
+
+	const closers = 16
+	var wg sync.WaitGroup
+	for i := 0; i < closers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			assert.NoError(t, storage.Close())
+		}()
+	}
+	wg.Wait()
+
+	assert.Nil(t, storage.data)
+	assert.Nil(t, storage.reader)
+	after := GetDiskCacheStats()
+	assert.Equal(t, before.ActiveMemoryBuffers, after.ActiveMemoryBuffers)
+	assert.Equal(t, before.CurrentMemoryUsageBytes, after.CurrentMemoryUsageBytes)
 }
 
 func BenchmarkUnmarshalBodyReusableImageRequest(b *testing.B) {

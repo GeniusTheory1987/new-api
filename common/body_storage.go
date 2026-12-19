@@ -106,6 +106,11 @@ func (m *memoryStorage) Close() error {
 	defer m.mu.Unlock()
 	if atomic.CompareAndSwapInt32(&m.closed, 0, 1) {
 		DecrementMemoryBuffers(m.size)
+		// Release the backing buffer and reader so the request body can be
+		// garbage-collected after close. Closed checks in the accessors keep
+		// the storage rejecting reads, seeks, snapshots, and new readers.
+		m.data = nil
+		m.reader = nil
 	}
 	return nil
 }
