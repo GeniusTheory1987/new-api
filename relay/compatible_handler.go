@@ -60,9 +60,10 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 	} else {
 		// 如果支持StreamOptions，且请求中没有设置StreamOptions，根据配置文件设置StreamOptions
 		if constant.ForceStreamOption {
-			request.StreamOptions = &dto.StreamOptions{
-				IncludeUsage: true,
+			if request.StreamOptions == nil {
+				request.StreamOptions = &dto.StreamOptions{}
 			}
+			request.StreamOptions.IncludeUsage = true
 		}
 	}
 
@@ -129,7 +130,15 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		}
 
 		// remove disabled fields for OpenAI API
-		jsonData, err = relaycommon.RemoveDisabledFields(jsonData, info.ChannelOtherSettings, info.ChannelSetting.PassThroughBodyEnabled)
+		disabledFieldSettings := info.ChannelOtherSettings
+		if info.RelayMode == relayconstant.RelayModeChatCompletions &&
+			(info.ChannelType == constant.ChannelTypeOpenAI || info.ChannelType == constant.ChannelTypeAzure) {
+			// Non-pass-through OpenAI chat conversion forwards unmodeled fields
+			// as-is, so keep service_tier there; other endpoints and channels
+			// retain the default filtering.
+			disabledFieldSettings.AllowServiceTier = true
+		}
+		jsonData, err = relaycommon.RemoveDisabledFields(jsonData, disabledFieldSettings, info.ChannelSetting.PassThroughBodyEnabled)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}

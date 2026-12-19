@@ -1,9 +1,11 @@
 package dto
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 
@@ -134,9 +136,75 @@ type GeneralOpenAIRequest struct {
 
 	// Internal conversion state; never serialized to an upstream protocol.
 	ReasoningConversion *ReasoningConversionState `json:"-"`
+
+	// Extra keeps top-level fields this struct does not model yet, so an
+	// OpenAI-compatible chat request forwards them instead of silently dropping
+	// them. It is exported so common.DeepCopy copies it; MarshalJSON writes it
+	// back only where modeled fields do not already emit the key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+var generalOpenAIRequestKnownFields = GetJSONFieldNames(reflect.TypeFor[GeneralOpenAIRequest]())
+
+func lowerJSONFieldNames(fields map[string]struct{}) map[string]string {
+	lower := make(map[string]string, len(fields))
+	for name := range fields {
+		lower[strings.ToLower(name)] = name
+	}
+	return lower
+}
+
+func (r *GeneralOpenAIRequest) UnmarshalJSON(data []byte) error {
+	type generalOpenAIRequestFields GeneralOpenAIRequest
+	var fields generalOpenAIRequestFields
+	if err := kitutil.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	var all map[string]json.RawMessage
+	if err := kitutil.Unmarshal(data, &all); err != nil {
+		return err
+	}
+	knownLower := lowerJSONFieldNames(generalOpenAIRequestKnownFields)
+	for key := range all {
+		if _, known := knownLower[strings.ToLower(key)]; known {
+			delete(all, key)
+		}
+	}
+	*r = GeneralOpenAIRequest(fields)
+	if len(all) > 0 {
+		r.Extra = all
+	}
+	return nil
 }
 
 func (r GeneralOpenAIRequest) MarshalJSON() ([]byte, error) {
+	data, err := r.marshalModeledJSON()
+	if err != nil || len(r.Extra) == 0 {
+		return data, err
+	}
+	return mergeExtraJSON(data, r.Extra)
+}
+
+func mergeExtraJSON(base []byte, extra map[string]json.RawMessage) ([]byte, error) {
+	var modeled map[string]json.RawMessage
+	if err := kitutil.Unmarshal(base, &modeled); err != nil {
+		return nil, err
+	}
+	added := false
+	for key, value := range extra {
+		if _, exists := modeled[key]; exists {
+			continue
+		}
+		modeled[key] = value
+		added = true
+	}
+	if !added {
+		return base, nil
+	}
+	return kitutil.Marshal(modeled)
+}
+
+func (r GeneralOpenAIRequest) marshalModeledJSON() ([]byte, error) {
 	type Alias GeneralOpenAIRequest
 	if !IsQwenThinkingBudgetModel(r.Model) {
 		r.ThinkingBudget = nil
@@ -514,7 +582,77 @@ type StreamOptions struct {
 	IncludeObfuscation bool `json:"include_obfuscation,omitempty"`
 	// ContinuousUsageStats is a vLLM stream_options extension that emits
 	// usage on intermediate chunks. Optional so an explicit false is kept.
-	// ContinuousUsageStats *bool `json:"continuous_usage_stats,omitempty"`
+	ContinuousUsageStats *bool `json:"continuous_usage_stats,omitempty"`
+	// Extra keeps stream_options fields this struct does not model yet plus
+	// explicitly present false bool fields that omitempty would otherwise drop,
+	// encoded as a JSON object. It stays a json.RawMessage because
+	// StreamOptions is reachable from OpenAIResponsesRequest, whose clone
+	// fixture in relay/request_clone_test.go only accepts raw JSON slices. It is
+	// exported so common.DeepCopy copies it; MarshalJSON writes it back only
+	// where modeled fields do not already emit the key.
+	Extra json.RawMessage `json:"-"`
+}
+
+var streamOptionsKnownFields = GetJSONFieldNames(reflect.TypeFor[StreamOptions]())
+
+func (s *StreamOptions) UnmarshalJSON(data []byte) error {
+	type streamOptionsFields StreamOptions
+	var fields streamOptionsFields
+	if err := kitutil.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	var all map[string]json.RawMessage
+	if err := kitutil.Unmarshal(data, &all); err != nil {
+		return err
+	}
+	knownLower := lowerJSONFieldNames(streamOptionsKnownFields)
+	canonical := make(map[string]json.RawMessage, len(all))
+	for key, raw := range all {
+		if name, known := knownLower[strings.ToLower(key)]; known {
+			canonical[name] = raw
+		} else {
+			canonical[key] = raw
+		}
+	}
+	all = canonical
+	for key := range streamOptionsKnownFields {
+		raw := all[key]
+		explicitFalse := len(raw) > 0 && bytes.Equal(bytes.TrimSpace(raw), []byte("false"))
+		switch key {
+		case "include_usage":
+			if !fields.IncludeUsage && explicitFalse {
+				continue
+			}
+		case "include_obfuscation":
+			if !fields.IncludeObfuscation && explicitFalse {
+				continue
+			}
+		}
+		delete(all, key)
+	}
+	fields.Extra = nil
+	if len(all) > 0 {
+		extra, err := kitutil.Marshal(all)
+		if err != nil {
+			return err
+		}
+		fields.Extra = extra
+	}
+	*s = StreamOptions(fields)
+	return nil
+}
+
+func (s StreamOptions) MarshalJSON() ([]byte, error) {
+	type streamOptionsFields StreamOptions
+	data, err := kitutil.Marshal(streamOptionsFields(s))
+	if err != nil || len(s.Extra) == 0 {
+		return data, err
+	}
+	var extra map[string]json.RawMessage
+	if err := kitutil.Unmarshal(s.Extra, &extra); err != nil {
+		return nil, err
+	}
+	return mergeExtraJSON(data, extra)
 }
 
 func (r *GeneralOpenAIRequest) GetMaxTokens() uint {
