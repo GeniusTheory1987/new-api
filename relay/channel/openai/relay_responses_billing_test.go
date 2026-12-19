@@ -333,6 +333,13 @@ func TestOaiResponsesHandlerBillsOnlySearchWebSearchActions(t *testing.T) {
 			},
 			wantWebSearchCalls: 0,
 		},
+		{
+			name: "explicit null action counts as legacy",
+			output: []dto.ResponsesOutput{
+				{Type: dto.BuildInCallWebSearchCall, Action: []byte(`null`)},
+			},
+			wantWebSearchCalls: 1,
+		},
 	}
 
 	for _, tc := range tests {

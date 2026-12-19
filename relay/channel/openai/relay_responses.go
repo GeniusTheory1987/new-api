@@ -110,11 +110,12 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 
 // isBillableResponsesWebSearchCall reports whether a web_search_call output
 // item should be billed as a paid web_search call. Legacy items without an
-// action keep counting; when an action is present, only real search actions
-// bill, so open_page/find/find_in_page and malformed actions do not.
+// action (or with a null action) keep counting; when an action is present,
+// only real search actions bill, so open_page/find/find_in_page and malformed
+// actions do not.
 func isBillableResponsesWebSearchCall(output dto.ResponsesOutput) bool {
 	actionPayload := bytes.TrimSpace(output.Action)
-	if len(actionPayload) == 0 {
+	if len(actionPayload) == 0 || bytes.Equal(actionPayload, []byte("null")) {
 		return true
 	}
 	var action struct {
