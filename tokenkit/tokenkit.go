@@ -98,10 +98,20 @@ func modelVersion(model, prefix string) (major, minor int, ok bool) {
 	}
 }
 
+// Long runs of letters or digits are split into chunks so their estimate grows
+// with length. The first chunk keeps the calibrated run weight; every further
+// chunk adds it again. Digits are grouped in threes, matching tiktoken's
+// pre-tokenizer; letters use eight, the average length of a repeated-letter
+// token in BPE vocabularies. Ordinary words fit in the first chunk.
+const (
+	letterChunkRunes = 8
+	digitChunkRunes  = 3
+)
+
 // weights are the estimated tokens per text feature.
 type weights struct {
-	Word       float64 // Latin word (each run of letters)
-	Number     float64 // each run of digits
+	Word       float64 // first chunk of each run of letters
+	Number     float64 // first chunk of each run of digits
 	CJK        float64 // each Chinese, Japanese, or Korean character
 	Symbol     float64 // each ordinary punctuation mark
 	MathSymbol float64 // each math symbol (∑, ∫, ∂, √, ...)
@@ -160,10 +170,12 @@ func EstimateFamily(family Family, text string) int {
 		number
 	)
 	current := none
+	runLen := 0
 
 	for _, r := range text {
 		if unicode.IsSpace(r) {
 			current = none
+			runLen = 0
 			if r == '\n' || r == '\t' {
 				count += w.Newline
 			} else {
@@ -174,35 +186,45 @@ func EstimateFamily(family Family, text string) int {
 
 		if isCJK(r) {
 			current = none
+			runLen = 0
 			count += w.CJK
 			continue
 		}
 
 		if isEmoji(r) {
 			current = none
+			runLen = 0
 			count += w.Emoji
 			continue
 		}
 
-		// A run of letters or digits counts once; switching between letters
-		// and digits starts a new run.
+		// The first chunk of a run of letters or digits counts once; further
+		// chunks add the same family weight, so long runs scale with length.
+		// Switching between letters and digits starts a new run.
 		if unicode.IsLetter(r) || unicode.IsNumber(r) {
 			next := latin
+			chunk := letterChunkRunes
+			weight := w.Word
 			if unicode.IsNumber(r) {
 				next = number
+				chunk = digitChunkRunes
+				weight = w.Number
 			}
 			if current != next {
-				if next == number {
-					count += w.Number
-				} else {
-					count += w.Word
-				}
 				current = next
+				runLen = 1
+				count += weight
+				continue
+			}
+			runLen++
+			if runLen > chunk && (runLen-1)%chunk == 0 {
+				count += weight
 			}
 			continue
 		}
 
 		current = none
+		runLen = 0
 		switch {
 		case isMathSymbol(r):
 			count += w.MathSymbol
