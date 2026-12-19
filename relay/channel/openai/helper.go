@@ -219,6 +219,35 @@ func processCompletionsStreamResponse(streamResponse dto.CompletionsStreamRespon
 	}
 }
 
+// captureUpstreamRequestID stores a non-empty upstream response id in the gin
+// context under common.UpstreamRequestIdKey so the consumption log can record
+// it. An existing non-empty value (for example captured from a response
+// header) is preserved.
+func captureUpstreamRequestID(c *gin.Context, upstreamRequestID string) {
+	if c == nil || upstreamRequestID == "" {
+		return
+	}
+	if c.GetString(common.UpstreamRequestIdKey) != "" {
+		return
+	}
+	c.Set(common.UpstreamRequestIdKey, upstreamRequestID)
+}
+
+// captureUpstreamRequestIDFromStreamChunk extracts the response id from one
+// streamed chunk and captures it when no upstream request id is set yet.
+func captureUpstreamRequestIDFromStreamChunk(c *gin.Context, data string) {
+	if c == nil || data == "" || c.GetString(common.UpstreamRequestIdKey) != "" {
+		return
+	}
+	var chunk struct {
+		Id string `json:"id"`
+	}
+	if err := common.UnmarshalJsonStr(data, &chunk); err != nil {
+		return
+	}
+	captureUpstreamRequestID(c, chunk.Id)
+}
+
 func handleLastResponse(lastStreamData string, responseId *string, createAt *int64,
 	systemFingerprint *string, model *string, usage **dto.Usage,
 	containStreamUsage *bool, info *relaycommon.RelayInfo,
