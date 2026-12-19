@@ -66,6 +66,10 @@ var MaxRecentItems = 1000
 
 var PasswordLoginEnabled = true
 var PasswordLoginEncryptionEnabled = false
+
+// LoginPasswordConcurrencyLimit caps concurrent login password
+// verification operations per instance. 0 means unlimited.
+var LoginPasswordConcurrencyLimit = 0
 var PasswordRegisterEnabled = true
 var EmailVerificationEnabled = false
 var GitHubOAuthEnabled = false

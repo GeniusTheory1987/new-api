@@ -141,6 +141,16 @@ Redis 限流使用原子 Lua 固定窗口，替代旧的近似滑动窗口 List 
 
 开放注册仍会受 Critical IP 限流保护，但分布式 IP 多账号攻击不能仅靠 IP 限流阻止。公网开放注册的部署应同时启用 Turnstile 和邮箱验证；更强的设备或多维风控需作为独立安全项目设计。
 
+### 登录密码校验并发上限
+
+密码校验（bcrypt / argon2id）会占用 CPU，登录接口除按 IP 的 CriticalRateLimit 外，还支持按实例限制并发中的密码校验数量，避免多 IP 攻击耗尽实例 CPU：
+
+- 环境变量：`LOGIN_PASSWORD_CONCURRENCY_LIMIT`，默认值及 `0` 表示不限制，保持现有行为；非负整数按单实例最大并发数生效，非法或负数按 `0` 处理。
+- 系统选项：`LoginPasswordConcurrencyLimit`（通过通用选项接口读写），值为非负整数字符串，`0` 表示不限制；负数、非整数在更新时被拒绝。该选项可动态调整，无需重启。
+- 限制为进程内（单实例）计数，不使用 Redis 分布式锁；多实例部署时每个实例分别计数。
+- 达到上限后，新的登录密码校验在运行密码哈希之前直接返回 HTTP `429`，并带非空的 `Retry-After` 响应头（当前为 `1` 秒），客户端应稍后重试；校验正常结束或发生 panic 时都会释放名额。
+- 仅作用于 `/api/user/login` 的密码校验流程，不影响 OAuth、Passkey、2FA 等其它鉴权流程。
+
 ## PAT 调用契约
 
 面板 PAT（个人访问令牌）通过 `Authorization: Bearer <pat>` 发送，也兼容单值 `Authorization: <pat>`；不接受 URL 参数。`New-Api-User` 不参与鉴权。

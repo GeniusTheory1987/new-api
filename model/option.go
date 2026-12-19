@@ -40,6 +40,7 @@ func InitOptionMap() {
 	common.OptionMap["ImageUploadPermission"] = strconv.Itoa(common.ImageUploadPermission)
 	common.OptionMap["ImageDownloadPermission"] = strconv.Itoa(common.ImageDownloadPermission)
 	common.OptionMap["PasswordLoginEnabled"] = strconv.FormatBool(common.PasswordLoginEnabled)
+	common.OptionMap[common.LoginPasswordConcurrencyLimitOption] = strconv.Itoa(common.LoginPasswordConcurrencyLimit)
 	common.OptionMap["PasswordRegisterEnabled"] = strconv.FormatBool(common.PasswordRegisterEnabled)
 	common.OptionMap["EmailVerificationEnabled"] = strconv.FormatBool(common.EmailVerificationEnabled)
 	common.OptionMap["GitHubOAuthEnabled"] = strconv.FormatBool(common.GitHubOAuthEnabled)
@@ -279,6 +280,10 @@ func validateOptionValue(key string, value string) error {
 	if key == operation_setting.LogMaxRangeDaysOptionKey {
 		return operation_setting.ValidateLogMaxRangeDays(value)
 	}
+	if key == common.LoginPasswordConcurrencyLimitOption {
+		_, err := common.ParseLoginPasswordConcurrencyLimit(value)
+		return err
+	}
 	if key == operation_setting.SystemTaskRetentionDaysOptionKey {
 		return operation_setting.ValidateSystemTaskRetentionDays(value)
 	}
@@ -390,6 +395,17 @@ func updateOptionMap(key string, value string) (err error) {
 	if key == retiredThemeOptionKey || key == legacyAccessTokenRetireAtKey {
 		common.OptionMapRWMutex.Lock()
 		delete(common.OptionMap, key)
+		common.OptionMapRWMutex.Unlock()
+		return nil
+	}
+	if key == common.LoginPasswordConcurrencyLimitOption {
+		limit, parseErr := common.ParseLoginPasswordConcurrencyLimit(value)
+		if parseErr != nil {
+			return parseErr
+		}
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap[key] = value
+		common.LoginPasswordConcurrencyLimit = limit
 		common.OptionMapRWMutex.Unlock()
 		return nil
 	}

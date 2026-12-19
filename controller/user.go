@@ -91,9 +91,11 @@ func Login(c *gin.Context) {
 		Username: username,
 		Password: password,
 	}
-	err = user.ValidateAndFill()
+	err = verifyLoginPasswordWithLimit(&user)
 	if err != nil {
 		switch {
+		case errors.Is(err, errLoginPasswordConcurrencyBusy):
+			writeLoginPasswordConcurrencyLimited(c)
 		case errors.Is(err, model.ErrDatabase):
 			common.SysLog(common.LogText("Login database error for user %s: %v", username, err))
 			common.ApiErrorT(c, "Database error, please contact the administrator")
