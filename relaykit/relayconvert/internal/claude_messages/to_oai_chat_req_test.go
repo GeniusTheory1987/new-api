@@ -109,6 +109,122 @@ func TestClaudeMessagesRequestToOpenAIChatToolResultContent(t *testing.T) {
 	}
 }
 
+func TestClaudeMessagesRequestToOpenAIChatFlattensAssistantTextContent(t *testing.T) {
+	textBlock := func(text string) dto.ClaudeMediaMessage {
+		return dto.ClaudeMediaMessage{Type: "text", Text: lo.ToPtr(text)}
+	}
+
+	t.Run("single text block becomes string content", func(t *testing.T) {
+		got, err := ClaudeMessagesRequestToOpenAIChat(context.Background(), dto.ClaudeRequest{
+			Model:     "claude-test",
+			MaxTokens: lo.ToPtr(uint(64)),
+			Messages: []dto.ClaudeMessage{
+				{Role: "user", Content: "hello"},
+				{Role: "assistant", Content: []dto.ClaudeMediaMessage{textBlock("hi there")}},
+			},
+		}, &convmeta.Values{})
+		require.NoError(t, err)
+		require.Len(t, got.Messages, 2)
+		assistant := got.Messages[1]
+		assert.Equal(t, "assistant", assistant.Role)
+		assert.True(t, assistant.IsStringContent())
+		assert.Equal(t, "hi there", assistant.StringContent())
+	})
+
+	t.Run("multiple text blocks join with newline skipping empty", func(t *testing.T) {
+		got, err := ClaudeMessagesRequestToOpenAIChat(context.Background(), dto.ClaudeRequest{
+			Model:     "claude-test",
+			MaxTokens: lo.ToPtr(uint(64)),
+			Messages: []dto.ClaudeMessage{
+				{Role: "user", Content: "explain"},
+				{Role: "assistant", Content: []dto.ClaudeMediaMessage{
+					textBlock("first"),
+					textBlock(""),
+					textBlock("second"),
+					{Type: "input_text", Text: lo.ToPtr("third")},
+				}},
+			},
+		}, &convmeta.Values{})
+		require.NoError(t, err)
+		require.Len(t, got.Messages, 2)
+		assistant := got.Messages[1]
+		assert.True(t, assistant.IsStringContent())
+		assert.Equal(t, "first\nsecond\nthird", assistant.StringContent())
+	})
+
+	t.Run("user assistant user multi-turn flattens assistant content", func(t *testing.T) {
+		got, err := ClaudeMessagesRequestToOpenAIChat(context.Background(), dto.ClaudeRequest{
+			Model:     "claude-test",
+			MaxTokens: lo.ToPtr(uint(64)),
+			Messages: []dto.ClaudeMessage{
+				{Role: "user", Content: []dto.ClaudeMediaMessage{textBlock("question")}},
+				{Role: "assistant", Content: []dto.ClaudeMediaMessage{textBlock("part one"), textBlock("part two")}},
+				{Role: "user", Content: "follow-up"},
+			},
+		}, &convmeta.Values{})
+		require.NoError(t, err)
+		require.Len(t, got.Messages, 3)
+		assert.Equal(t, []string{"user", "assistant", "user"}, []string{got.Messages[0].Role, got.Messages[1].Role, got.Messages[2].Role})
+		assert.True(t, got.Messages[1].IsStringContent())
+		assert.Equal(t, "part one\npart two", got.Messages[1].StringContent())
+		assert.Equal(t, "follow-up", got.Messages[2].StringContent())
+	})
+}
+
+func TestClaudeMessagesRequestToOpenAIChatKeepsNonTextAssistantArrays(t *testing.T) {
+	const imageData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+	t.Run("assistant text and tool_use keeps tool calls and array content", func(t *testing.T) {
+		got, err := ClaudeMessagesRequestToOpenAIChat(context.Background(), dto.ClaudeRequest{
+			Model:     "claude-test",
+			MaxTokens: lo.ToPtr(uint(64)),
+			Messages: []dto.ClaudeMessage{
+				{Role: "user", Content: "take a screenshot"},
+				{Role: "assistant", Content: []dto.ClaudeMediaMessage{
+					{Type: "text", Text: lo.ToPtr("Let me look.")},
+					{Type: "tool_use", Id: "toolu_1", Name: "screenshot", Input: map[string]any{}},
+				}},
+			},
+		}, &convmeta.Values{})
+		require.NoError(t, err)
+		require.Len(t, got.Messages, 2)
+		assistant := got.Messages[1]
+		assert.Equal(t, "assistant", assistant.Role)
+		assert.False(t, assistant.IsStringContent())
+		assert.Len(t, assistant.ParseToolCalls(), 1)
+		assert.Equal(t, "toolu_1", assistant.ParseToolCalls()[0].ID)
+		parts := assistant.ParseContent()
+		require.Len(t, parts, 1)
+		assert.Equal(t, dto.ContentTypeText, parts[0].Type)
+		assert.Equal(t, "Let me look.", parts[0].Text)
+	})
+
+	t.Run("assistant text and image keeps media content array", func(t *testing.T) {
+		got, err := ClaudeMessagesRequestToOpenAIChat(context.Background(), dto.ClaudeRequest{
+			Model:     "claude-test",
+			MaxTokens: lo.ToPtr(uint(64)),
+			Messages: []dto.ClaudeMessage{
+				{Role: "user", Content: "describe"},
+				{Role: "assistant", Content: []dto.ClaudeMediaMessage{
+					{Type: "text", Text: lo.ToPtr("An image:")},
+					{Type: "image", Source: &dto.ClaudeMessageSource{Type: "base64", MediaType: "image/png", Data: imageData}},
+				}},
+			},
+		}, &convmeta.Values{})
+		require.NoError(t, err)
+		require.Len(t, got.Messages, 2)
+		assistant := got.Messages[1]
+		assert.False(t, assistant.IsStringContent())
+		assert.IsType(t, []dto.MediaContent{}, assistant.Content)
+		parts := assistant.ParseContent()
+		require.Len(t, parts, 2)
+		assert.Equal(t, dto.ContentTypeText, parts[0].Type)
+		assert.Equal(t, dto.ContentTypeImageURL, parts[1].Type)
+		require.NotNil(t, parts[1].GetImageMedia())
+		assert.Equal(t, "data:image/png;base64,"+imageData, parts[1].GetImageMedia().Url)
+	})
+}
+
 func TestClaudeMessagesRequestToOpenAIChatKeepsParallelToolResultsContiguous(t *testing.T) {
 	const dataURL = "data:image/png;base64,iVBORw0KGgo="
 	got, err := ClaudeMessagesRequestToOpenAIChat(context.Background(), dto.ClaudeRequest{
