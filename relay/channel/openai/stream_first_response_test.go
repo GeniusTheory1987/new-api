@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -171,6 +172,225 @@ func TestOaiStreamHandler_FirstResponseTimeSkipsEmptyChunks(t *testing.T) {
 	assert.GreaterOrEqual(t, info.FirstResponseTime.Sub(info.StartTime), 70*time.Millisecond)
 	assert.Contains(t, recorder.Body.String(), `"reasoning_content":"Think"`)
 	assert.Contains(t, recorder.Body.String(), `"content":"Hello"`)
+}
+
+func TestHasResponsesStreamOutput(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+		want bool
+	}{
+		{
+			name: "response created",
+			data: `{"type":"response.created","response":{"id":"resp_1","model":"gpt-4o"}}`,
+		},
+		{
+			name: "response in progress",
+			data: `{"type":"response.in_progress","response":{"id":"resp_1","model":"gpt-4o"}}`,
+		},
+		{
+			name: "response completed",
+			data: `{"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":10,"output_tokens":10,"total_tokens":20}}}`,
+		},
+		{
+			name: "response done",
+			data: `{"type":"response.done","response":{"id":"resp_1","status":"completed"}}`,
+		},
+		{
+			name: "response failed",
+			data: `{"type":"response.failed","response":{"id":"resp_1","status":"failed"}}`,
+		},
+		{
+			name: "response incomplete",
+			data: `{"type":"response.incomplete","response":{"id":"resp_1","status":"incomplete"}}`,
+		},
+		{
+			name: "response error",
+			data: `{"type":"response.error","code":"server_error","message":"failed"}`,
+		},
+		{
+			name: "error event",
+			data: `{"type":"error","error":{"message":"failed","type":"server_error"}}`,
+		},
+		{
+			name: "missing type",
+			data: `{"response":{"id":"resp_1"}}`,
+		},
+		{
+			name: "unknown type",
+			data: `{"type":"response.something_else"}`,
+		},
+		{
+			name: "non json payload",
+			data: `not-json`,
+		},
+		{
+			name: "empty payload",
+			data: ``,
+		},
+		{
+			name: "output text delta",
+			data: `{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"Hello"}`,
+			want: true,
+		},
+		{
+			name: "output text done",
+			data: `{"type":"response.output_text.done","output_index":0,"content_index":0,"text":"Hello"}`,
+			want: true,
+		},
+		{
+			name: "output text annotation added",
+			data: `{"type":"response.output_text.annotation.added","output_index":0,"content_index":0,"annotation":{"type":"url_citation"}}`,
+			want: true,
+		},
+		{
+			name: "refusal delta",
+			data: `{"type":"response.refusal.delta","output_index":0,"content_index":0,"delta":"I cannot"}`,
+			want: true,
+		},
+		{
+			name: "reasoning text delta",
+			data: `{"type":"response.reasoning_text.delta","item_id":"rs_1","output_index":0,"content_index":0,"delta":"Step"}`,
+			want: true,
+		},
+		{
+			name: "reasoning summary text delta",
+			data: `{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":"Plan"}`,
+			want: true,
+		},
+		{
+			name: "reasoning summary part added",
+			data: `{"type":"response.reasoning_summary_part.added","item_id":"rs_1","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}`,
+			want: true,
+		},
+		{
+			name: "function call arguments delta",
+			data: `{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\"city\":"}`,
+			want: true,
+		},
+		{
+			name: "custom tool call input delta",
+			data: `{"type":"response.custom_tool_call_input.delta","item_id":"ctc_1","output_index":0,"delta":"query"}`,
+			want: true,
+		},
+		{
+			name: "audio delta",
+			data: `{"type":"response.audio.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"AAAA"}`,
+			want: true,
+		},
+		{
+			name: "audio transcript delta",
+			data: `{"type":"response.audio_transcript.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"Hello"}`,
+			want: true,
+		},
+		{
+			name: "output item added",
+			data: `{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","content":[]}}`,
+			want: true,
+		},
+		{
+			name: "output item done",
+			data: `{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","content":[]}}`,
+			want: true,
+		},
+		{
+			name: "content part added",
+			data: `{"type":"response.content_part.added","item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}`,
+			want: true,
+		},
+		{
+			name: "content part done",
+			data: `{"type":"response.content_part.done","item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"Hello"}}`,
+			want: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, hasResponsesStreamOutput(tt.data))
+		})
+	}
+}
+
+func TestOaiResponsesStreamHandler_FirstResponseTimeSkipsMetadataEvents(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	gin.SetMode(gin.TestMode)
+
+	created := `{"type":"response.created","response":{"id":"resp_1","model":"gpt-4o"}}`
+	inProgress := `{"type":"response.in_progress","response":{"id":"resp_1","model":"gpt-4o"}}`
+	completed := `{"type":"response.completed","response":{"id":"resp_1","model":"gpt-4o","status":"completed","usage":{"input_tokens":10,"output_tokens":0,"total_tokens":10}}}`
+
+	for _, tc := range []struct {
+		name         string
+		events       []string
+		wantResponse bool
+	}{
+		{
+			name:   "metadata only leaves first response pending",
+			events: []string{created, inProgress, completed},
+		},
+		{
+			name: "output text delta sets first response",
+			events: []string{
+				created,
+				inProgress,
+				`{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"hello"}`,
+				`{"type":"response.output_text.done","output_index":0,"content_index":0,"text":"hello"}`,
+				completed,
+			},
+			wantResponse: true,
+		},
+		{
+			name: "reasoning summary delta sets first response",
+			events: []string{
+				created,
+				inProgress,
+				`{"type":"response.reasoning_summary_text.delta","output_index":0,"item_id":"rs_1","delta":"thinking"}`,
+				completed,
+			},
+			wantResponse: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now().Add(-time.Second))
+			stream := true
+			info, err := relaycommon.GenRelayInfo(c, types.RelayFormatOpenAIResponses, &dto.OpenAIResponsesRequest{Model: "gpt-4o", Stream: &stream}, nil)
+			require.NoError(t, err)
+			info.ChannelMeta = &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"}
+			info.DisablePing = true
+			info.SetEstimatePromptTokens(10)
+			initialFirstResponseTime := info.FirstResponseTime
+
+			var body strings.Builder
+			for _, event := range tc.events {
+				body.WriteString("data: " + event + "\n\n")
+			}
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(body.String())),
+			}
+
+			usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
+
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			if tc.wantResponse {
+				assert.False(t, info.IsFirstResponsePending())
+				assert.True(t, info.HasSendResponse())
+				assert.True(t, info.FirstResponseTime.After(initialFirstResponseTime))
+			} else {
+				assert.True(t, info.IsFirstResponsePending())
+				assert.False(t, info.HasSendResponse())
+				assert.Equal(t, initialFirstResponseTime, info.FirstResponseTime)
+			}
+		})
+	}
 }
 
 func TestOaiStreamHandler_ZeroOutputDoesNotSetFirstResponseTime(t *testing.T) {

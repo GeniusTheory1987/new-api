@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -640,6 +641,193 @@ func TestClaudeResponsePassesInputTransformationsThrough(t *testing.T) {
 		transformations + `,"usage":{"input_tokens":5,"output_tokens":1}}}`
 	require.Nil(t, NewStream(c, info).HandleData(c, info, event))
 	assert.Contains(t, w.Body.String(), "data: "+event+"\n")
+}
+
+func TestClaudeStreamHandler_FirstResponseTimeSkipsMetadataEvents(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+
+	messageStart := `{"type":"message_start","message":{"id":"msg_1","model":"claude-opus-4-8","usage":{"input_tokens":100,"output_tokens":1}}}`
+	messageDelta := `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}}`
+	messageStop := `{"type":"message_stop"}`
+
+	for _, tc := range []struct {
+		name         string
+		events       []string
+		wantResponse bool
+		wantBody     string
+	}{
+		{
+			name:   "metadata only leaves first response pending",
+			events: []string{messageStart, `{"type":"ping"}`, `{"type":"content_block_stop","index":0}`, messageDelta, messageStop},
+		},
+		{
+			name: "content block start sets first response",
+			events: []string{
+				messageStart,
+				`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}`,
+				messageDelta,
+				messageStop,
+			},
+			wantResponse: true,
+			wantBody:     "hello",
+		},
+		{
+			name: "content block delta sets first response",
+			events: []string{
+				messageStart,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}`,
+				messageDelta,
+				messageStop,
+			},
+			wantResponse: true,
+			wantBody:     "plan",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now().Add(-time.Second))
+			stream := true
+			info, err := relaycommon.GenRelayInfo(c, types.RelayFormatClaude, &dto.ClaudeRequest{Model: "claude-opus-4-8", Stream: &stream}, nil)
+			require.NoError(t, err)
+			info.ChannelMeta = &relaycommon.ChannelMeta{UpstreamModelName: "claude-opus-4-8"}
+			info.DisablePing = true
+			initialFirstResponseTime := info.FirstResponseTime
+
+			var body strings.Builder
+			for _, event := range tc.events {
+				body.WriteString("data: " + event + "\n\n")
+			}
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(body.String())),
+			}
+
+			usage, apiErr := ClaudeStreamHandler(c, resp, info)
+
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			if tc.wantResponse {
+				assert.False(t, info.IsFirstResponsePending())
+				assert.True(t, info.HasSendResponse())
+				assert.True(t, info.FirstResponseTime.After(initialFirstResponseTime))
+				assert.Contains(t, recorder.Body.String(), tc.wantBody)
+			} else {
+				assert.True(t, info.IsFirstResponsePending())
+				assert.False(t, info.HasSendResponse())
+				assert.Equal(t, initialFirstResponseTime, info.FirstResponseTime)
+			}
+		})
+	}
+}
+
+func TestHasClaudeStreamOutput(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+		want bool
+	}{
+		{
+			name: "message start",
+			data: `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-4-8","content":[],"usage":{"input_tokens":100,"output_tokens":1}}}`,
+		},
+		{
+			name: "message delta",
+			data: `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":50}}`,
+		},
+		{
+			name: "message stop",
+			data: `{"type":"message_stop"}`,
+		},
+		{
+			name: "content block stop",
+			data: `{"type":"content_block_stop","index":0}`,
+		},
+		{
+			name: "ping",
+			data: `{"type":"ping"}`,
+		},
+		{
+			name: "error",
+			data: `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`,
+		},
+		{
+			name: "signature delta",
+			data: `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}`,
+		},
+		{
+			name: "content block start without block",
+			data: `{"type":"content_block_start","index":0}`,
+		},
+		{
+			name: "content block start without block type",
+			data: `{"type":"content_block_start","index":0,"content_block":{"type":""}}`,
+		},
+		{
+			name: "content block delta without delta",
+			data: `{"type":"content_block_delta","index":0}`,
+		},
+		{
+			name: "non json payload",
+			data: `not-json`,
+		},
+		{
+			name: "empty payload",
+			data: ``,
+		},
+		{
+			name: "text block start",
+			data: `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+			want: true,
+		},
+		{
+			name: "thinking block start",
+			data: `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+			want: true,
+		},
+		{
+			name: "tool use block start",
+			data: `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{}}}`,
+			want: true,
+		},
+		{
+			name: "server tool use block start",
+			data: `{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srv_1","name":"web_search","input":{}}}`,
+			want: true,
+		},
+		{
+			name: "redacted thinking block start",
+			data: `{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}`,
+			want: true,
+		},
+		{
+			name: "text delta",
+			data: `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}`,
+			want: true,
+		},
+		{
+			name: "thinking delta",
+			data: `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me check."}}`,
+			want: true,
+		},
+		{
+			name: "tool input delta",
+			data: `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"city\":\"Paris\"}"}}`,
+			want: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, hasClaudeStreamOutput(tt.data))
+		})
+	}
 }
 
 func TestClaudeThinkingTokensMapToOpenAIReasoningTokens(t *testing.T) {

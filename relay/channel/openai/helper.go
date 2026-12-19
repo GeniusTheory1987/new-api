@@ -76,6 +76,54 @@ func hasOpenAIStreamOutput(data string) bool {
 	return false
 }
 
+// hasResponsesStreamOutput reports whether an OpenAI Responses SSE data
+// payload carries generated output or tool-call output rather than lifecycle,
+// terminal, error, or progress metadata.
+func hasResponsesStreamOutput(data string) bool {
+	var event struct {
+		Type string `json:"type"`
+	}
+	if err := common.UnmarshalJsonStr(data, &event); err != nil {
+		return false
+	}
+	switch event.Type {
+	case "response.output_text.delta",
+		"response.output_text.done",
+		"response.output_text.annotation.added",
+		"response.refusal.delta",
+		"response.refusal.done",
+		"response.reasoning_text.delta",
+		"response.reasoning_text.done",
+		"response.reasoning_summary_text.delta",
+		"response.reasoning_summary_text.done",
+		"response.reasoning_summary_part.added",
+		"response.reasoning_summary_part.done",
+		"response.function_call_arguments.delta",
+		"response.function_call_arguments.done",
+		"response.custom_tool_call_input.delta",
+		"response.custom_tool_call_input.done",
+		"response.audio.delta",
+		"response.audio.done",
+		"response.audio_transcript.delta",
+		"response.audio_transcript.done",
+		"response.output_audio.delta",
+		"response.output_audio.done",
+		"response.output_audio_transcript.delta",
+		"response.output_audio_transcript.done",
+		"response.output_item.added",
+		"response.output_item.done",
+		"response.content_part.added",
+		"response.content_part.done",
+		"response.code_interpreter_call_code.delta",
+		"response.code_interpreter_call_code.done",
+		"response.mcp_call.arguments.delta",
+		"response.mcp_call.arguments.done",
+		"response.image_generation_call.partial_image":
+		return true
+	}
+	return false
+}
+
 // 辅助函数
 func HandleStreamFormat(c *gin.Context, info *relaycommon.RelayInfo, data string, forceFormat bool, thinkToContent bool) error {
 	switch info.RelayFormat {
