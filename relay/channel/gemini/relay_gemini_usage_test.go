@@ -8,16 +8,23 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/tokenkit"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestStreamResponseGeminiChat2OpenAIAttachesUsageMetadata(t *testing.T) {
@@ -1027,5 +1034,225 @@ func TestGeminiHandlersCountGroundingQueries(t *testing.T) {
 			}
 			assert.Equal(t, tt.want, counts)
 		})
+	}
+}
+
+type geminiInlineImageBillingFixture struct {
+	db      *gorm.DB
+	logDB   *gorm.DB
+	user    model.User
+	token   model.Token
+	channel model.Channel
+}
+
+func setupGeminiInlineImageBilling(t *testing.T) *geminiInlineImageBillingFixture {
+	t.Helper()
+
+	oldDB, oldLogDB := model.DB, model.LOG_DB
+	oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	oldRedis, oldMemoryCache := common.RedisEnabled, common.MemoryCacheEnabled
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+
+	logDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	logSQLDB, err := logDB.DB()
+	require.NoError(t, err)
+	logSQLDB.SetMaxOpenConns(1)
+
+	model.DB, model.LOG_DB = db, logDB
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	common.RedisEnabled = false
+	common.MemoryCacheEnabled = false
+
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.SetDatabaseTypes(oldMainType, oldLogType)
+		common.RedisEnabled, common.MemoryCacheEnabled = oldRedis, oldMemoryCache
+		require.NoError(t, sqlDB.Close())
+		require.NoError(t, logSQLDB.Close())
+	})
+
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}))
+	require.NoError(t, logDB.AutoMigrate(&model.Log{}))
+
+	user := model.User{Username: "gemini-inline-image-billing", Quota: 2_000_000, Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "gemini-inline-image-billing-key", Name: "gemini-inline-image-billing", RemainQuota: 2_000_000, Status: common.TokenStatusEnabled}
+	require.NoError(t, db.Create(&token).Error)
+	channel := model.Channel{Name: "gemini-inline-image-billing", Key: "unused", Status: common.ChannelStatusEnabled}
+	require.NoError(t, db.Create(&channel).Error)
+
+	return &geminiInlineImageBillingFixture{db: db, logDB: logDB, user: user, token: token, channel: channel}
+}
+
+func newGeminiImageBillingInfo(t *testing.T, fixture *geminiInlineImageBillingFixture) *relaycommon.RelayInfo {
+	t.Helper()
+
+	const expression = `tier("image", fixed(0.01)) * image_count`
+	requested := 1
+	request := billingexpr.RequestInput{ImageCount: &requested}
+	cost, trace, err := billingexpr.RunExprWithRequest(expression, billingexpr.TokenParams{}, request)
+	require.NoError(t, err)
+	reservation, err := billingexpr.QuotaRoundStrict(cost / 1_000_000 * common.QuotaPerUnit)
+	require.NoError(t, err)
+	snapshot := &billingexpr.BillingSnapshot{
+		EstimatedImageCount:      trace.ImageCount,
+		BillingMode:              "tiered_expr",
+		ModelName:                "gemini-2.5-flash",
+		ExprString:               expression,
+		ExprHash:                 billingexpr.ExprHashString(expression),
+		GroupRatio:               1,
+		EstimatedPromptTokens:    100,
+		EstimatedQuotaAfterGroup: reservation,
+		EstimatedTier:            trace.MatchedTier,
+		EstimatedBillingUnit:     trace.BillingUnit,
+		EstimatedFixedPrice:      trace.FixedPrice,
+		QuotaPerUnit:             common.QuotaPerUnit,
+		ExprVersion:              billingexpr.ExprVersion(expression),
+	}
+	info := &relaycommon.RelayInfo{
+		UserId:                fixture.user.Id,
+		TokenId:               fixture.token.Id,
+		TokenKey:              fixture.token.Key,
+		RelayFormat:           types.RelayFormatGemini,
+		OriginModelName:       "gemini-2.5-flash",
+		UsingGroup:            "default",
+		UserGroup:             "default",
+		UserSetting:           dto.UserSetting{BillingPreference: "wallet_only"},
+		ForcePreConsume:       true,
+		StartTime:             time.Now(),
+		ChannelMeta:           &relaycommon.ChannelMeta{ChannelId: fixture.channel.Id, UpstreamModelName: "gemini-2.5-flash"},
+		PriceData:             hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+		TieredBillingSnapshot: snapshot,
+		BillingRequestInput:   &request,
+	}
+	info.SetEstimatePromptTokens(100)
+	return info
+}
+
+func geminiInlineImagePart() dto.GeminiPart {
+	return dto.GeminiPart{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: "iVBORw0KGgo="}}
+}
+
+func geminiInlineImageResponse(images int) dto.GeminiChatResponse {
+	parts := make([]dto.GeminiPart, 0, images)
+	for range images {
+		parts = append(parts, geminiInlineImagePart())
+	}
+	if len(parts) == 0 {
+		parts = append(parts, dto.GeminiPart{Text: "plain text answer"})
+	}
+	return dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{{Content: dto.GeminiChatContent{Role: "model", Parts: parts}}},
+		UsageMetadata: dto.GeminiUsageMetadata{
+			PromptTokenCount:     100,
+			CandidatesTokenCount: 42,
+			TotalTokenCount:      142,
+		},
+	}
+}
+
+func geminiInlineImageStreamBody(t *testing.T, images int) string {
+	t.Helper()
+	if images == 0 {
+		payload, err := common.Marshal(geminiInlineImageResponse(0))
+		require.NoError(t, err)
+		return "data: " + string(payload) + "\n" + "data: [DONE]\n"
+	}
+	var frames []string
+	if images > 1 {
+		first, err := common.Marshal(geminiInlineImageResponse(1))
+		require.NoError(t, err)
+		frames = append(frames, string(first))
+		last, err := common.Marshal(geminiInlineImageResponse(images - 1))
+		require.NoError(t, err)
+		frames = append(frames, string(last))
+	} else {
+		only, err := common.Marshal(geminiInlineImageResponse(1))
+		require.NoError(t, err)
+		frames = append(frames, string(only))
+	}
+	body := ""
+	for _, frame := range frames {
+		body += "data: " + frame + "\n"
+	}
+	return body + "data: [DONE]\n"
+}
+
+func TestGeminiNativeHandlersBillActualInlineImageCount(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 300
+	t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
+
+	for _, tc := range []struct {
+		name              string
+		images            int
+		wantQuota         int
+		wantLogImageCount float64
+		wantBillingCount  *int
+	}{
+		{name: "three images", images: 3, wantQuota: 15000, wantLogImageCount: 3, wantBillingCount: common.GetPointer(3)},
+		{name: "single image", images: 1, wantQuota: 5000, wantLogImageCount: 1, wantBillingCount: common.GetPointer(1)},
+		{name: "no image", images: 0, wantQuota: 5000, wantLogImageCount: 1, wantBillingCount: nil},
+	} {
+		for _, stream := range []bool{false, true} {
+			mode := "generateContent"
+			if stream {
+				mode = "streamGenerateContent"
+			}
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				fixture := setupGeminiInlineImageBilling(t)
+				info := newGeminiImageBillingInfo(t, fixture)
+
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				path := "/v1beta/models/gemini-2.5-flash:generateContent"
+				if stream {
+					path = "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+				}
+				c.Request = httptest.NewRequest(http.MethodPost, path, nil)
+
+				require.Nil(t, service.PreConsumeBilling(c, 5000, info))
+
+				var usage *dto.Usage
+				var apiErr *types.NewAPIError
+				if stream {
+					resp := &http.Response{Body: io.NopCloser(strings.NewReader(geminiInlineImageStreamBody(t, tc.images)))}
+					usage, apiErr = GeminiTextGenerationStreamHandler(c, info, resp)
+				} else {
+					payload, err := common.Marshal(geminiInlineImageResponse(tc.images))
+					require.NoError(t, err)
+					resp := &http.Response{Body: io.NopCloser(bytes.NewReader(payload))}
+					usage, apiErr = GeminiTextGenerationHandler(c, info, resp)
+				}
+				require.Nil(t, apiErr)
+				require.NotNil(t, usage)
+
+				if tc.wantBillingCount == nil {
+					assert.Nil(t, info.BillingImageCount)
+				} else {
+					require.NotNil(t, info.BillingImageCount)
+					assert.Equal(t, *tc.wantBillingCount, *info.BillingImageCount)
+				}
+
+				service.PostTextConsumeQuota(c, info, usage, nil)
+
+				var log model.Log
+				require.NoError(t, fixture.logDB.Where("user_id = ?", fixture.user.Id).Take(&log).Error)
+				assert.Equal(t, tc.wantQuota, log.Quota)
+				var other map[string]any
+				require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+				assert.Equal(t, tc.wantLogImageCount, other["image_count"])
+
+				remaining, err := model.GetUserQuota(fixture.user.Id, true)
+				require.NoError(t, err)
+				assert.Equal(t, 2_000_000-tc.wantQuota, remaining)
+			})
+		}
 	}
 }

@@ -159,18 +159,17 @@ func countGeminiBillableFunctionCalls(info *relaycommon.RelayInfo, response *dto
 }
 
 func buildUsageFromGeminiResponse(c *gin.Context, info *relaycommon.RelayInfo, response *dto.GeminiChatResponse) dto.Usage {
+	var inlineOutput geminiInlineOutput
+	inlineOutput.observe(response)
+	info.UpdateImageCount(int64(inlineOutput.images))
 	metadata := response.GetUsageMetadata()
 	if dto.HasGeminiUsageMetadataTokens(metadata) {
 		usage := buildUsageFromGeminiMetadata(metadata, info.GetEstimatePromptTokens())
 		if usage.CompletionTokens == 0 {
-			var inlineOutput geminiInlineOutput
-			inlineOutput.observe(response)
 			patchGeminiZeroCompletionUsage(c, info, &usage, geminiResponseUsageText(response), inlineOutput)
 		}
 		return usage
 	}
-	var inlineOutput geminiInlineOutput
-	inlineOutput.observe(response)
 	usage := service.ResponseText2Usage(c, geminiResponseUsageText(response), info.UpstreamModelName, info.GetEstimatePromptTokens())
 	if inlineOutput.fillZeroCompletion(usage) {
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
@@ -374,6 +373,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		}
 	})
 	info.StreamStatus.RequireTerminal()
+	info.UpdateImageCount(int64(inlineOutput.images))
 
 	if !hasBillableUsageMetadata {
 		if info.ReceivedResponseCount > 0 {
