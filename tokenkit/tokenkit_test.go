@@ -63,6 +63,47 @@ func TestCountUsesTiktokenForOpenAIModels(t *testing.T) {
 	assert.Equal(t, Estimate("claude-sonnet-5", text), Count("claude-sonnet-5", text))
 }
 
+func TestEstimateScalesLongLetterRuns(t *testing.T) {
+	short := Estimate("auto", "A")
+	long := Estimate("auto", strings.Repeat("A", 100000))
+
+	require.NotEqual(t, 2, long)
+	require.Greater(t, long, short)
+	// A long run must scale roughly with its length, not stay at one word weight.
+	require.Greater(t, long, 1000)
+	require.Less(t, long, 100000)
+	assert.Equal(t, long, Count("auto", strings.Repeat("A", 100000)))
+}
+
+func TestEstimateScalesLongDigitRuns(t *testing.T) {
+	short := Estimate("auto", "1")
+	long := Estimate("auto", strings.Repeat("1", 100000))
+
+	require.NotEqual(t, 2, long)
+	require.Greater(t, long, short)
+	require.Greater(t, long, 1000)
+	require.Less(t, long, 100000)
+}
+
+func TestEstimateLongRunsGrowMonotonically(t *testing.T) {
+	lengths := []int{1, 10, 100, 1000, 10000, 100000}
+	for _, repeat := range []string{"A", "1"} {
+		prev := 0
+		for _, n := range lengths {
+			got := Estimate("auto", strings.Repeat(repeat, n))
+			assert.Greater(t, got, prev, "%q length %d", repeat, n)
+			prev = got
+		}
+	}
+}
+
+func TestEstimateShortRunsKeepExistingWeights(t *testing.T) {
+	// Short runs still count once with their calibrated family weights.
+	assert.Equal(t, 5, EstimateFamily(FamilyUnknown, "Hello world 42"))
+	assert.Equal(t, 2, EstimateFamily(FamilyUnknown, "Println"))
+	assert.Equal(t, 2, EstimateFamily(FamilyUnknown, "统计"))
+}
+
 // Long runs without separators are cut before encoding so BPE stays linear;
 // ordinary text is counted exactly and cut runs stay within 0.5%.
 func TestCountCutsOnlyLongRuns(t *testing.T) {
