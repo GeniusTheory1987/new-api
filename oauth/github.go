@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -27,6 +29,17 @@ type gitHubOAuthResponse struct {
 	AccessToken string `json:"access_token"`
 	Scope       string `json:"scope"`
 	TokenType   string `json:"token_type"`
+}
+
+func isJSONContentType(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	if mediaType == "application/json" {
+		return true
+	}
+	return strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json")
 }
 
 type gitHubUser struct {
@@ -83,11 +96,42 @@ func (p *GitHubProvider) ExchangeToken(ctx context.Context, code string, c *gin.
 
 	logger.LogDebug(ctx, "[OAuth-GitHub] ExchangeToken response status: %d", res.StatusCode)
 
+	if res.StatusCode < http.StatusOK || res.StatusCode >= http.StatusMultipleChoices {
+		body, _ := io.ReadAll(io.LimitReader(res.Body, 500))
+		bodyStr := strings.TrimSpace(string(body))
+		logger.LogError(ctx, common.LogText("[OAuth-GitHub] ExchangeToken failed: status=%d, body=%s", res.StatusCode, bodyStr))
+		return nil, NewOAuthErrorWithRaw(
+			common.NewMessage(msgTokenFailed, map[string]any{"provider": "GitHub"}),
+			fmt.Sprintf("status %d", res.StatusCode),
+		)
+	}
+
+	contentType := res.Header.Get("Content-Type")
+	if !isJSONContentType(contentType) {
+		logger.LogError(ctx, common.LogText("[OAuth-GitHub] ExchangeToken failed: unexpected content type %q (status=%d)", contentType, res.StatusCode))
+		return nil, NewOAuthErrorWithRaw(
+			common.NewMessage(msgTokenFailed, map[string]any{"provider": "GitHub"}),
+			fmt.Sprintf("status %d: unexpected content type %q", res.StatusCode, contentType),
+		)
+	}
+
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		logger.LogError(ctx, common.LogText("[OAuth-GitHub] ExchangeToken read error: %s", err.Error()))
+		return nil, NewOAuthErrorWithRaw(
+			common.NewMessage(msgTokenFailed, map[string]any{"provider": "GitHub"}),
+			err.Error(),
+		)
+	}
+
 	var oAuthResponse gitHubOAuthResponse
-	err = json.NewDecoder(res.Body).Decode(&oAuthResponse)
+	err = json.Unmarshal(body, &oAuthResponse)
 	if err != nil {
 		logger.LogError(ctx, common.LogText("[OAuth-GitHub] ExchangeToken decode error: %s", err.Error()))
-		return nil, err
+		return nil, NewOAuthErrorWithRaw(
+			common.NewMessage(msgTokenFailed, map[string]any{"provider": "GitHub"}),
+			err.Error(),
+		)
 	}
 
 	if oAuthResponse.AccessToken == "" {
