@@ -2,6 +2,7 @@ package minimax
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -81,6 +82,101 @@ func TestConvertImageRequest(t *testing.T) {
 	}
 	if payload["response_format"] != "url" {
 		t.Fatalf("response_format = %#v, want %q", payload["response_format"], "url")
+	}
+}
+
+func TestConvertAudioRequestUsesUpstreamModelName(t *testing.T) {
+	t.Parallel()
+
+	gin.SetMode(gin.TestMode)
+
+	speed := 1.25
+	tests := []struct {
+		name            string
+		originModelName string
+		channelMeta     *relaycommon.ChannelMeta
+		wantModel       string
+	}{
+		{
+			name:            "mapped model uses upstream model name",
+			originModelName: "my-tts",
+			channelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "speech-2.6-turbo"},
+			wantModel:       "speech-2.6-turbo",
+		},
+		{
+			name:            "unmapped model keeps origin model name",
+			originModelName: "speech-02-hd",
+			channelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "speech-02-hd"},
+			wantModel:       "speech-02-hd",
+		},
+		{
+			name:            "empty upstream model falls back to origin model name",
+			originModelName: "speech-02-hd",
+			channelMeta:     &relaycommon.ChannelMeta{},
+			wantModel:       "speech-02-hd",
+		},
+		{
+			name:            "missing channel meta falls back to origin model name",
+			originModelName: "speech-02-hd",
+			channelMeta:     nil,
+			wantModel:       "speech-02-hd",
+		},
+	}
+
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			adaptor := &Adaptor{}
+			info := &relaycommon.RelayInfo{
+				RelayMode:       relayconstant.RelayModeAudioSpeech,
+				OriginModelName: tt.originModelName,
+				ChannelMeta:     tt.channelMeta,
+			}
+			request := dto.AudioRequest{
+				Model:          tt.originModelName,
+				Input:          "hello minimax",
+				Voice:          "female-shaonv",
+				ResponseFormat: "hex",
+				Speed:          &speed,
+			}
+
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			reader, err := adaptor.ConvertAudioRequest(c, info, request)
+			if err != nil {
+				t.Fatalf("ConvertAudioRequest returned error: %v", err)
+			}
+
+			body, err := io.ReadAll(reader)
+			if err != nil {
+				t.Fatalf("io.ReadAll returned error: %v", err)
+			}
+
+			var payload MiniMaxTTSRequest
+			if err := json.Unmarshal(body, &payload); err != nil {
+				t.Fatalf("json.Unmarshal returned error: %v", err)
+			}
+
+			if payload.Model != tt.wantModel {
+				t.Fatalf("model = %q, want %q (body: %s)", payload.Model, tt.wantModel, body)
+			}
+			if payload.Text != request.Input {
+				t.Fatalf("text = %q, want %q", payload.Text, request.Input)
+			}
+			if payload.VoiceSetting.VoiceID != request.Voice {
+				t.Fatalf("voice_id = %q, want %q", payload.VoiceSetting.VoiceID, request.Voice)
+			}
+			if payload.VoiceSetting.Speed != speed {
+				t.Fatalf("speed = %v, want %v", payload.VoiceSetting.Speed, speed)
+			}
+			if payload.OutputFormat != "hex" {
+				t.Fatalf("output_format = %q, want %q", payload.OutputFormat, "hex")
+			}
+			if got := c.GetString("response_format"); got != "hex" {
+				t.Fatalf("response_format = %q, want %q", got, "hex")
+			}
+		})
 	}
 }
 
