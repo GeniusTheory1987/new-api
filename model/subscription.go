@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -882,12 +883,21 @@ func GetAllActiveUserSubscriptions(userId int) ([]SubscriptionSummary, error) {
 // HasActiveUserSubscription returns whether the user has any active subscription.
 // This is a lightweight existence check to avoid heavy pre-consume transactions.
 func HasActiveUserSubscription(userId int) (bool, error) {
+	return HasActiveUserSubscriptionWithContext(context.Background(), userId)
+}
+
+// HasActiveUserSubscriptionWithContext is HasActiveUserSubscription bound to ctx
+// so a canceled request stops waiting for a database connection.
+func HasActiveUserSubscriptionWithContext(ctx context.Context, userId int) (bool, error) {
 	if userId <= 0 {
 		return false, errors.New("invalid userId")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	now := common.GetTimestamp()
 	var count int64
-	if err := DB.Model(&UserSubscription{}).
+	if err := DB.WithContext(ctx).Model(&UserSubscription{}).
 		Where("user_id = ? AND status = ? AND end_time > ?", userId, "active", now).
 		Count(&count).Error; err != nil {
 		return false, err
@@ -899,12 +909,21 @@ func HasActiveUserSubscription(userId int) (bool, error) {
 // after the user's subscription quota is exhausted. A single active subscription that
 // disallows wallet overflow (allow_wallet_overflow = false) blocks the fallback.
 func UserActiveSubscriptionsAllowWalletOverflow(userId int) (bool, error) {
+	return UserActiveSubscriptionsAllowWalletOverflowWithContext(context.Background(), userId)
+}
+
+// UserActiveSubscriptionsAllowWalletOverflowWithContext is
+// UserActiveSubscriptionsAllowWalletOverflow bound to ctx.
+func UserActiveSubscriptionsAllowWalletOverflowWithContext(ctx context.Context, userId int) (bool, error) {
 	if userId <= 0 {
 		return false, errors.New("invalid userId")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	now := common.GetTimestamp()
 	var strictCount int64
-	if err := DB.Model(&UserSubscription{}).
+	if err := DB.WithContext(ctx).Model(&UserSubscription{}).
 		Where("user_id = ? AND status = ? AND end_time > ? AND allow_wallet_overflow = ?",
 			userId, "active", now, false).
 		Count(&strictCount).Error; err != nil {
