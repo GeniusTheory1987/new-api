@@ -173,105 +173,109 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 			if err != nil {
 				return nil, err
 			}
-			var toolCalls []dto.ToolCallRequest
-			mediaMessages := make([]dto.MediaContent, 0, len(content))
+			if flattened, ok := flattenAssistantTextBlocks(claudeMessage.Role, content); ok {
+				openAIMessage.SetStringContent(flattened)
+			} else {
+				var toolCalls []dto.ToolCallRequest
+				mediaMessages := make([]dto.MediaContent, 0, len(content))
 
-			for blockIndex, mediaMsg := range content {
-				if _, exists := toolNames[mediaMsg.Id]; !exists {
-					toolNames[mediaMsg.Id] = mediaMsg.Name
-				}
-				switch mediaMsg.Type {
-				case "text", "input_text":
-					message := dto.MediaContent{
-						Type:         "text",
-						Text:         mediaMsg.GetText(),
-						CacheControl: mediaMsg.CacheControl,
+				for blockIndex, mediaMsg := range content {
+					if _, exists := toolNames[mediaMsg.Id]; !exists {
+						toolNames[mediaMsg.Id] = mediaMsg.Name
 					}
-					mediaMessages = append(mediaMessages, message)
-				case "image":
-					url := claudeImageSourceURL(mediaMsg.Source)
-					if url == "" {
-						sourceType := ""
-						if mediaMsg.Source != nil {
-							sourceType = mediaMsg.Source.Type
+					switch mediaMsg.Type {
+					case "text", "input_text":
+						message := dto.MediaContent{
+							Type:         "text",
+							Text:         mediaMsg.GetText(),
+							CacheControl: mediaMsg.CacheControl,
 						}
-						convdiag.Add(ctx, types.ConversionDiagnostic{
-							Code:     "unsupported_media_source",
-							Path:     fmt.Sprintf("messages[%d].content[%d].source", messageIndex, blockIndex),
-							Message:  fmt.Sprintf("OpenAI Chat Completions cannot reference a Claude image with source type %q; the image was omitted", sourceType),
-							Severity: types.ConversionDiagnosticError,
-						})
-						continue
-					}
-					mediaMessages = append(mediaMessages, dto.MediaContent{
-						Type:     "image_url",
-						ImageUrl: &dto.MessageImageUrl{Url: url},
-					})
-				case "document":
-					if mediaMsg.Source != nil && mediaMsg.Source.Type == "text" {
-						// A plain-text document keeps its content as a Chat text part.
-						mediaMessages = append(mediaMessages, dto.MediaContent{Type: "text", Text: kitutil.Interface2String(mediaMsg.Source.Data)})
-						continue
-					}
-					if mediaMsg.Source == nil || mediaMsg.Source.Type != "base64" || mediaMsg.Source.MediaType != "application/pdf" {
-						sourceType, mediaType := "", ""
-						if mediaMsg.Source != nil {
-							sourceType, mediaType = mediaMsg.Source.Type, mediaMsg.Source.MediaType
+						mediaMessages = append(mediaMessages, message)
+					case "image":
+						url := claudeImageSourceURL(mediaMsg.Source)
+						if url == "" {
+							sourceType := ""
+							if mediaMsg.Source != nil {
+								sourceType = mediaMsg.Source.Type
+							}
+							convdiag.Add(ctx, types.ConversionDiagnostic{
+								Code:     "unsupported_media_source",
+								Path:     fmt.Sprintf("messages[%d].content[%d].source", messageIndex, blockIndex),
+								Message:  fmt.Sprintf("OpenAI Chat Completions cannot reference a Claude image with source type %q; the image was omitted", sourceType),
+								Severity: types.ConversionDiagnosticError,
+							})
+							continue
 						}
-						convdiag.Add(ctx, types.ConversionDiagnostic{
-							Code:     "unsupported_media_source",
-							Path:     fmt.Sprintf("messages[%d].content[%d].source", messageIndex, blockIndex),
-							Message:  fmt.Sprintf("OpenAI Chat Completions carries only base64 PDF and plain-text documents, not a %q source of type %q; the document was omitted", sourceType, mediaType),
-							Severity: types.ConversionDiagnosticError,
+						mediaMessages = append(mediaMessages, dto.MediaContent{
+							Type:     "image_url",
+							ImageUrl: &dto.MessageImageUrl{Url: url},
 						})
-						continue
+					case "document":
+						if mediaMsg.Source != nil && mediaMsg.Source.Type == "text" {
+							// A plain-text document keeps its content as a Chat text part.
+							mediaMessages = append(mediaMessages, dto.MediaContent{Type: "text", Text: kitutil.Interface2String(mediaMsg.Source.Data)})
+							continue
+						}
+						if mediaMsg.Source == nil || mediaMsg.Source.Type != "base64" || mediaMsg.Source.MediaType != "application/pdf" {
+							sourceType, mediaType := "", ""
+							if mediaMsg.Source != nil {
+								sourceType, mediaType = mediaMsg.Source.Type, mediaMsg.Source.MediaType
+							}
+							convdiag.Add(ctx, types.ConversionDiagnostic{
+								Code:     "unsupported_media_source",
+								Path:     fmt.Sprintf("messages[%d].content[%d].source", messageIndex, blockIndex),
+								Message:  fmt.Sprintf("OpenAI Chat Completions carries only base64 PDF and plain-text documents, not a %q source of type %q; the document was omitted", sourceType, mediaType),
+								Severity: types.ConversionDiagnosticError,
+							})
+							continue
+						}
+						mediaMessages = append(mediaMessages, dto.MediaContent{
+							Type: dto.ContentTypeFile,
+							File: &dto.MessageFile{
+								FileName: "document.pdf",
+								FileData: "data:application/pdf;base64," + kitutil.Interface2String(mediaMsg.Source.Data),
+							},
+						})
+					case "tool_use":
+						toolCall := dto.ToolCallRequest{
+							ID:   mediaMsg.Id,
+							Type: "function",
+							Function: dto.FunctionRequest{
+								Name:      mediaMsg.Name,
+								Arguments: requestToJSONString(mediaMsg.Input),
+							},
+						}
+						toolCalls = append(toolCalls, toolCall)
+					case "tool_result":
+						toolName := mediaMsg.Name
+						if toolName == "" {
+							unnamedToolResults = append(unnamedToolResults, unnamedToolResult{index: len(openAIMessages), id: mediaMsg.ToolUseId})
+						}
+						oaiToolMessage := dto.Message{
+							Role:       "tool",
+							Name:       &toolName,
+							ToolCallId: mediaMsg.ToolUseId,
+						}
+						if mediaMsg.IsStringContent() {
+							oaiToolMessage.SetStringContent(mediaMsg.GetStringContent())
+						} else {
+							content, media := claudeToolResultToChat(mediaMsg.ParseMediaContent())
+							oaiToolMessage.SetStringContent(content)
+							// A Chat tool message only carries text. Images from the tool result
+							// join the user message this Claude message becomes, which lands right
+							// after the tool batch and keeps the tool messages contiguous.
+							mediaMessages = append(mediaMessages, media...)
+						}
+						openAIMessages = append(openAIMessages, oaiToolMessage)
 					}
-					mediaMessages = append(mediaMessages, dto.MediaContent{
-						Type: dto.ContentTypeFile,
-						File: &dto.MessageFile{
-							FileName: "document.pdf",
-							FileData: "data:application/pdf;base64," + kitutil.Interface2String(mediaMsg.Source.Data),
-						},
-					})
-				case "tool_use":
-					toolCall := dto.ToolCallRequest{
-						ID:   mediaMsg.Id,
-						Type: "function",
-						Function: dto.FunctionRequest{
-							Name:      mediaMsg.Name,
-							Arguments: requestToJSONString(mediaMsg.Input),
-						},
-					}
-					toolCalls = append(toolCalls, toolCall)
-				case "tool_result":
-					toolName := mediaMsg.Name
-					if toolName == "" {
-						unnamedToolResults = append(unnamedToolResults, unnamedToolResult{index: len(openAIMessages), id: mediaMsg.ToolUseId})
-					}
-					oaiToolMessage := dto.Message{
-						Role:       "tool",
-						Name:       &toolName,
-						ToolCallId: mediaMsg.ToolUseId,
-					}
-					if mediaMsg.IsStringContent() {
-						oaiToolMessage.SetStringContent(mediaMsg.GetStringContent())
-					} else {
-						content, media := claudeToolResultToChat(mediaMsg.ParseMediaContent())
-						oaiToolMessage.SetStringContent(content)
-						// A Chat tool message only carries text. Images from the tool result
-						// join the user message this Claude message becomes, which lands right
-						// after the tool batch and keeps the tool messages contiguous.
-						mediaMessages = append(mediaMessages, media...)
-					}
-					openAIMessages = append(openAIMessages, oaiToolMessage)
 				}
-			}
 
-			if len(toolCalls) > 0 {
-				openAIMessage.SetToolCalls(toolCalls)
-			}
-			if len(mediaMessages) > 0 {
-				openAIMessage.SetMediaContent(mediaMessages)
+				if len(toolCalls) > 0 {
+					openAIMessage.SetToolCalls(toolCalls)
+				}
+				if len(mediaMessages) > 0 {
+					openAIMessage.SetMediaContent(mediaMessages)
+				}
 			}
 		}
 		if len(openAIMessage.ParseContent()) > 0 || len(openAIMessage.ToolCalls) > 0 {
@@ -284,6 +288,27 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 
 	openAIRequest.Messages = openAIMessages
 	return &openAIRequest, nil
+}
+
+// flattenAssistantTextBlocks returns the string content for an assistant message whose
+// content array holds only text blocks. Strict OpenAI-compatible upstreams reject array
+// content on assistant messages, so pure-text arrays are flattened symmetrically with
+// user messages. Any non-text block (tool_use, tool_result, image, document, unknown)
+// keeps the general conversion path so tool calls and media payloads stay unchanged.
+func flattenAssistantTextBlocks(role string, content []dto.ClaudeMediaMessage) (string, bool) {
+	if role != "assistant" || len(content) == 0 {
+		return "", false
+	}
+	texts := make([]string, 0, len(content))
+	for _, block := range content {
+		if block.Type != "text" && block.Type != "input_text" {
+			return "", false
+		}
+		if text := block.GetText(); text != "" {
+			texts = append(texts, text)
+		}
+	}
+	return strings.Join(texts, "\n"), true
 }
 
 // claudeToolResultToChat maps a structured tool_result content array onto Chat Completions,
