@@ -117,6 +117,13 @@ func (p *RetryParam) ResetRetryNextTry() {
 //	Retry=3: GroupB, priority1 (startRetryIndex=2, priorityRetry=1)
 //	         分组B, 优先级1
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
+	channel, group, _, err := CacheGetRandomSatisfiedChannelWithFilter(param)
+	return channel, group, err
+}
+
+// CacheGetRandomSatisfiedChannelWithFilter resolves a random channel and also
+// reports the filter kind that eliminated every candidate, if any.
+func CacheGetRandomSatisfiedChannelWithFilter(param *RetryParam) (*model.Channel, string, dto.ChannelFilterKind, error) {
 	filters := GetChannelConstraints(param.Ctx).Filters
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
 
@@ -124,7 +131,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
 		autoGroups := GetRequestAutoGroups(param.Ctx, userGroup)
 		if len(autoGroups) == 0 {
-			return nil, param.TokenGroup, errors.New("auto groups is not enabled")
+			return nil, param.TokenGroup, "", errors.New("auto groups is not enabled")
 		}
 
 		// startGroupIndex: the group index to start searching from
@@ -140,6 +147,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 
 		// A later group can still serve the model after an earlier lookup fails.
 		var lookupErr error
+		var lookupEmptiedBy dto.ChannelFilterKind
 		for i := startGroupIndex; i < len(autoGroups); i++ {
 			autoGroup := autoGroups[i]
 			// Calculate priorityRetry for current group
@@ -152,7 +160,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			priorityRetry := max(groupRetry-affinityRetryOffset, 0)
 			logger.LogDebug(param.Ctx, "Auto selecting group: %s, priorityRetry: %d", autoGroup, priorityRetry)
 
-			candidate, groupErr := model.GetRandomSatisfiedChannel(
+			candidate, groupEmptiedBy, groupErr := model.GetRandomSatisfiedChannelWithFilter(
 				autoGroup,
 				param.ModelName,
 				priorityRetry,
@@ -160,6 +168,8 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			)
 			if groupErr != nil {
 				lookupErr = groupErr
+			} else if candidate == nil && groupEmptiedBy != "" {
+				lookupEmptiedBy = groupEmptiedBy
 			}
 			if groupErr != nil || candidate == nil {
 				// Current group has no available channel for this model, try next group
@@ -197,21 +207,21 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 				// 保持在当前分组，保存当前状态
 				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i)
 			}
-			return candidate, autoGroup, nil
+			return candidate, autoGroup, "", nil
 		}
-		return nil, param.TokenGroup, lookupErr
+		return nil, param.TokenGroup, lookupEmptiedBy, lookupErr
 	}
 
-	channel, err := model.GetRandomSatisfiedChannel(
+	channel, emptiedBy, err := model.GetRandomSatisfiedChannelWithFilter(
 		param.TokenGroup,
 		param.ModelName,
 		max(param.GetRetry()-affinityRetryOffset, 0),
 		filters,
 	)
 	if err != nil {
-		return nil, param.TokenGroup, err
+		return nil, param.TokenGroup, "", err
 	}
-	return channel, param.TokenGroup, nil
+	return channel, param.TokenGroup, emptiedBy, nil
 }
 
 func pinnedTaskPluginIdentities(c *gin.Context, expected string) ([]int, []string) {
@@ -370,7 +380,8 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 	if channel == nil {
 		var err error
 		var configured bool
-		channel, selectGroup, err = CacheGetRandomSatisfiedChannel(retry)
+		var emptiedBy dto.ChannelFilterKind
+		channel, selectGroup, emptiedBy, err = CacheGetRandomSatisfiedChannelWithFilter(retry)
 		if channel == nil && err == nil {
 			groups := []string{usingGroup}
 			if usingGroup == "auto" {
@@ -389,6 +400,25 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			}
 		}
 		if channel == nil {
+			if emptiedBy == dto.FilterRequestPath {
+				showGroup := usingGroup
+				if usingGroup == "auto" {
+					showGroup = fmt.Sprintf("auto(%s)", selectGroup)
+				}
+				requestPath := retry.RequestPath
+				if requestPath == "" {
+					for _, filter := range constraints.Filters {
+						if filter.Kind == dto.FilterRequestPath && filter.RequestPath != "" {
+							requestPath = filter.RequestPath
+							break
+						}
+					}
+				}
+				return nil, selectGroup, &ChannelSelectError{
+					StatusCode: http.StatusNotFound, Code: types.ErrorCodeModelNotFound,
+					Message: fmt.Sprintf("No channel for model %s under group %s supports request path %s (distributor)", modelName, showGroup, requestPath),
+				}
+			}
 			status, messageID := http.StatusNotFound, i18n.MsgDistributorModelNotFound
 			if configured {
 				status, messageID = http.StatusServiceUnavailable, i18n.MsgDistributorNoAvailableChannel
