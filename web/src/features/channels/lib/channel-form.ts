@@ -41,6 +41,10 @@ import {
   validateAdvancedCustomConfig,
 } from './advanced-custom'
 import { readTaskExtendPluginKeys } from './channel-plugin-extensions'
+import {
+  isModelMappingValue,
+  validateModelMappingJson,
+} from './model-mapping-validation'
 import { supportsResponsesWebSocket } from './responses-websocket'
 
 // ============================================================================
@@ -133,7 +137,7 @@ function isOptionalModelMapping(value: string | undefined): boolean {
     const parsed = parseOptionalJson(value)
     if (parsed === undefined) return true
     if (!isJsonObjectValue(parsed)) return false
-    return Object.values(parsed).every((item) => typeof item === 'string')
+    return Object.values(parsed).every(isModelMappingValue)
   } catch {
     return false
   }
@@ -217,10 +221,7 @@ export const channelFormSchema = z
     model_mapping: z
       .string()
       .optional()
-      .refine(
-        isOptionalModelMapping,
-        'Model mapping must be a JSON object with string values'
-      ),
+      .refine(isOptionalModelMapping, 'Invalid model mapping'),
     priority: z.number().optional(),
     weight: z.number().optional(),
     test_model: z.string().optional(),
@@ -1063,8 +1064,7 @@ export function validateJSON(value: string): boolean {
  * Validate model mapping format
  */
 export function validateModelMapping(value: string): boolean {
-  if (!value || value.trim() === '') return true
-  return validateJSON(value)
+  return validateModelMappingJson(value).valid
 }
 
 /**

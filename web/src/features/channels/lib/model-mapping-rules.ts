@@ -17,6 +17,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 
+import { isModelMappingValue } from './model-mapping-validation'
+
 export type ModelMappingPair = {
   /** Request model name that users call. */
   from: string
@@ -113,7 +115,7 @@ export function mergeModelMappingPairs(
   current: string,
   pairs: readonly ModelMappingPair[]
 ): string | null {
-  const mapping: Record<string, string> = {}
+  const mapping: Record<string, string | string[]> = Object.create(null)
   const trimmed = current.trim()
   if (trimmed) {
     let parsed: unknown
@@ -126,7 +128,7 @@ export function mergeModelMappingPairs(
       return null
     }
     for (const [key, value] of Object.entries(parsed)) {
-      if (typeof value !== 'string') return null
+      if (!isModelMappingValue(value)) return null
       mapping[key] = value
     }
   }

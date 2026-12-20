@@ -34,6 +34,8 @@ import { ComboboxInput } from '@/components/ui/combobox-input'
 import { Input } from '@/components/ui/input'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 
+import { isModelMappingValue } from '../lib/model-mapping-validation'
+
 type MappingField = 'from' | 'to'
 
 /**
@@ -102,11 +104,40 @@ export function ModelMappingEditor(props: ModelMappingEditorProps) {
   const { t } = useTranslation()
   const inputsId = useId()
   const [mode, setMode] = useState<'visual' | 'json'>('visual')
-  const [rows, setRows] = useState<MappingRow[]>([])
+  const [rows, setRows] = useState<MappingRow[]>(() => {
+    try {
+      const parsed: unknown = JSON.parse(props.value || '{}')
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return []
+      }
+      return Object.entries(parsed)
+        .filter(
+          (entry): entry is [string, string] => typeof entry[1] === 'string'
+        )
+        .map(([from, to], index) => ({ id: `mapping-${index + 1}`, from, to }))
+    } catch {
+      return []
+    }
+  })
   const [jsonValue, setJsonValue] = useState(props.value)
+  const [externalValue, setExternalValue] = useState(props.value)
   const [jsonError, setJsonError] = useState<string | null>(null)
   const [filter, setFilter] = useState('')
-  const nextRowIdRef = useRef(0)
+  const hasCandidateArrays = useMemo(() => {
+    try {
+      const parsed: unknown = JSON.parse(jsonValue)
+      return Boolean(
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        Object.values(parsed).some(Array.isArray)
+      )
+    } catch {
+      return false
+    }
+  }, [jsonValue])
+  const editorMode = hasCandidateArrays ? 'json' : mode
+  const nextRowIdRef = useRef(rows.length)
   const lastEmittedRef = useRef(props.value)
   const pendingRowFocusRef = useRef<{
     rowId: string
@@ -151,9 +182,15 @@ export function ModelMappingEditor(props: ModelMappingEditorProps) {
         return false
       }
       const entries = Object.entries(parsed)
-      const invalidValue = entries.find(([, to]) => typeof to !== 'string')
+      const invalidValue = entries.find(([, to]) => !isModelMappingValue(to))
       if (invalidValue) {
-        setJsonError(t('Model mapping values must be strings'))
+        setJsonError(t('Invalid model mapping'))
+        return false
+      }
+      const containsArrays = entries.some(([, to]) => Array.isArray(to))
+      if (containsArrays) {
+        setRows([])
+        setJsonError(null)
         return false
       }
       setRows((previousRows) => {
@@ -196,19 +233,24 @@ export function ModelMappingEditor(props: ModelMappingEditorProps) {
     }
   }
 
-  const syncExternalValue = useEffectEvent(() => {
-    lastEmittedRef.current = props.value
-    setJsonValue(props.value)
-    parseJsonToRows(props.value)
-  })
+  // Adopt replacements before any user event can serialize stale rows. An echo
+  // of our own edit must not rebuild rows or discard an unfinished draft.
+  if (props.value !== externalValue) {
+    setExternalValue(props.value)
+    if (props.value !== jsonValue) {
+      setJsonValue(props.value)
+      parseJsonToRows(props.value)
+    }
+  }
 
   const commit = () => {
     props.onCommit?.(lastEmittedRef.current)
   }
 
-  // Only replace the draft when the external value changes, not on language changes.
+  // Prop replacements also become the next committed value. Language changes
+  // alone must not replace an unsaved draft.
   useEffect(() => {
-    syncExternalValue()
+    lastEmittedRef.current = props.value
   }, [props.value])
 
   // A freshly added row exists one commit after the click, so focus it once
@@ -322,6 +364,9 @@ export function ModelMappingEditor(props: ModelMappingEditorProps) {
   }
 
   const handleJsonChange = (newJson: string) => {
+    // Clearing or temporarily invalidating candidate JSON must keep its editor
+    // mounted so the user can finish the replacement.
+    setMode('json')
     setJsonValue(newJson)
     lastEmittedRef.current = newJson
     props.onChange(newJson)
@@ -343,6 +388,7 @@ export function ModelMappingEditor(props: ModelMappingEditorProps) {
 
   const handleModeChange = (nextMode: string) => {
     if (nextMode !== 'visual' && nextMode !== 'json') return
+    if (hasCandidateArrays || nextMode === editorMode) return
     if (nextMode === 'json') {
       const duplicates = getDuplicateSources(rows)
       if (duplicates.length === 0) {
@@ -354,8 +400,7 @@ export function ModelMappingEditor(props: ModelMappingEditorProps) {
       setMode('json')
       return
     }
-    parseJsonToRows(jsonValue)
-    setMode('visual')
+    if (parseJsonToRows(jsonValue)) setMode('visual')
   }
 
   const filterKeyword = filter.trim().toLowerCase()
@@ -379,10 +424,14 @@ export function ModelMappingEditor(props: ModelMappingEditorProps) {
         if (!event.currentTarget.contains(event.relatedTarget)) commit()
       }}
     >
-      <Tabs value={mode} onValueChange={handleModeChange} className='space-y-2'>
+      <Tabs
+        value={editorMode}
+        onValueChange={handleModeChange}
+        className='space-y-2'
+      >
         <div className='flex flex-wrap items-center justify-between gap-3'>
           <TabsList>
-            <TabsTrigger value='visual'>
+            <TabsTrigger value='visual' disabled={hasCandidateArrays}>
               <Table className='h-4 w-4' aria-hidden='true' />
               {t('Visual')}
             </TabsTrigger>

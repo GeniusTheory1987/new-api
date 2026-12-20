@@ -98,6 +98,18 @@ describe('deriveModelMappingPairs', () => {
 })
 
 describe('mergeModelMappingPairs', () => {
+  test('batch merge preserves untouched candidate arrays and replaces only requested keys', () => {
+    const merged = mergeModelMappingPairs('{"a":["x","","x"],"b":["old"]}', [
+      { from: 'b', to: 'new' },
+      { from: 'c', to: 'z' },
+    ])
+    expect(merged).not.toBeNull()
+    expect(JSON.parse(merged ?? '')).toEqual({
+      a: ['x', '', 'x'],
+      b: 'new',
+      c: 'z',
+    })
+  })
   test('appends new request names and updates existing ones in place', () => {
     expect(
       mergeModelMappingPairs('{"gpt-4o":"old","o3":"o3-all"}', [
