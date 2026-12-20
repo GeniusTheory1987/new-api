@@ -470,6 +470,10 @@ func decodeImageConfig(data []byte) (image.Config, string, error) {
 		return config, format, nil
 	}
 
+	if jpegConfig, jpegErr := decodeJPEGConfig(data, err); jpegErr == nil {
+		return jpegConfig, "jpeg", nil
+	}
+
 	reader.Seek(0, io.SeekStart)
 	config, err = webp.DecodeConfig(reader)
 	if err == nil {
