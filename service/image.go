@@ -170,6 +170,9 @@ func getImageConfig(reader io.Reader) (image.Config, string, error) {
 	if err == nil {
 		return config, format, nil
 	}
+	if jpegConfig, jpegErr := decodeJPEGConfig(data, err); jpegErr == nil {
+		return jpegConfig, "jpeg", nil
+	}
 	common.SysLog(common.LogText("fail to decode image config(gif, jpg, png): %s", err.Error()))
 
 	config, err = webp.DecodeConfig(bytes.NewReader(data))
