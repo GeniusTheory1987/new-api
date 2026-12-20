@@ -201,6 +201,7 @@ import {
   supportsNewAPIUpstream,
 } from '../../lib/channel-plugin-extensions'
 import { getChannelTypeConfig } from '../../lib/channel-type-config'
+import { isModelMappingValue } from '../../lib/model-mapping-validation'
 import {
   collectInvalidStatusCodeEntries,
   collectNewDisallowedStatusCodeRedirects,
@@ -296,12 +297,15 @@ const getModelMappingSyncBaseline = (
   }
   const models = new Set(parseModelsString(modelsValue))
   for (const [rawFrom, rawTo] of Object.entries(parsed)) {
-    if (typeof rawTo !== 'string') continue
+    if (!isModelMappingValue(rawTo)) continue
     const from = rawFrom.trim()
-    const to = rawTo.trim()
-    if (!from || !to) continue
+    const values = typeof rawTo === 'string' ? [rawTo] : rawTo
+    const candidates = values.map((value) => value.trim()).filter(Boolean)
+    if (!from || candidates.length === 0) continue
     if (models.has(from)) aliases.add(from)
-    if (!models.has(to)) targets.add(to)
+    for (const to of candidates) {
+      if (!models.has(to)) targets.add(to)
+    }
   }
   return { aliases, targets }
 }
@@ -1010,19 +1014,19 @@ export function ChannelMutateDrawer({
         return { ...createEmptyModelMappingGuardrail(), invalidJson: true }
       }
 
-      const entries = Object.entries(parsed).reduce<
-        Array<{ source: string; target: string }>
-      >((acc, [rawSource, rawTarget]) => {
-        const source = String(rawSource).trim()
-        const target = String(rawTarget ?? '').trim()
-
-        if (!source || !target) {
-          return acc
+      if (!validateModelMappingJson(currentModelMapping).valid) {
+        return { ...createEmptyModelMappingGuardrail(), invalidJson: true }
+      }
+      const entries = Object.entries(parsed).flatMap(
+        ([rawSource, rawTarget]) => {
+          const source = rawSource.trim()
+          const targets = Array.isArray(rawTarget) ? rawTarget : [rawTarget]
+          return targets.flatMap((value: unknown) => {
+            const target = typeof value === 'string' ? value.trim() : ''
+            return source && target ? [{ source, target }] : []
+          })
         }
-
-        acc.push({ source, target })
-        return acc
-      }, [])
+      )
 
       const missingSourceModels = [
         ...new Set(
@@ -1534,9 +1538,14 @@ export function ChannelMutateDrawer({
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
       for (const [from, to] of Object.entries(parsed)) {
-        if (typeof to !== 'string' || !from.trim() || !to.trim()) continue
+        if (!isModelMappingValue(to) || !from.trim()) continue
+        const values = typeof to === 'string' ? [to] : to
+        const candidates = values.map((value) => value.trim()).filter(Boolean)
+        if (candidates.length === 0) continue
         aliasSet.add(from.trim())
-        targetSet.add(to.trim())
+        for (const target of candidates) {
+          targetSet.add(target)
+        }
       }
       let models = parseModelsString(form.getValues('models') || '')
       models = models.filter(

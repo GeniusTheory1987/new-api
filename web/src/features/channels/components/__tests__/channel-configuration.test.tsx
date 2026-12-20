@@ -358,6 +358,80 @@ test('an unavailable default URL endpoint keeps the fallback placeholder and all
   expect(onInternalServerError).not.toHaveBeenCalled()
 })
 
+test.each([
+  {
+    name: 'candidate order and duplicates',
+    initial: { 'custom-model': ['first', 'second', 'first'] },
+    edited: { 'custom-model': ['second', 'first', 'second'] },
+  },
+  {
+    name: 'legacy values alongside candidates',
+    initial: { 'custom-model': ['first', 'second', 'first'], legacy: 'old' },
+    edited: { 'custom-model': ['first', 'second', 'first'], legacy: 'new' },
+  },
+])('editing candidate JSON saves and reopens $name', async (mapping) => {
+  editingChannel = {
+    ...editingChannel,
+    models: 'custom-model,legacy',
+    model_mapping: JSON.stringify(mapping.initial),
+  }
+  const put = vi.spyOn(api, 'put').mockImplementation(async (_url, body) => {
+    editingChannel = { ...editingChannel, ...(body as Partial<Channel>) }
+    return { data: { success: true } }
+  })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
+  const field = await screen.findByRole('textbox', { name: 'Model Mapping' })
+
+  await user.clear(field)
+  expect(screen.getByRole('textbox', { name: 'Model Mapping' })).toHaveFocus()
+  await user.paste(JSON.stringify(mapping.edited))
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const submitted = put.mock.calls[0]?.[1] as Channel
+  expect(JSON.parse(submitted.model_mapping || '{}')).toEqual(mapping.edited)
+  await waitFor(() =>
+    expect(
+      screen.queryByRole('button', { name: 'Update Channel' })
+    ).not.toBeInTheDocument()
+  )
+  await user.click(screen.getByRole('button', { name: 'Open channel' }))
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
+  expect(
+    await screen.findByRole('textbox', { name: 'Model Mapping' })
+  ).toHaveValue(JSON.stringify(mapping.edited))
+})
+
+test('editing candidate JSON to a mixed-type array shows validation feedback without saving', async () => {
+  editingChannel = {
+    ...editingChannel,
+    model_mapping: '{"custom-model":["first","second"]}',
+  }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
+  const field = await screen.findByRole('textbox', { name: 'Model Mapping' })
+
+  await user.clear(field)
+  expect(screen.getByRole('textbox', { name: 'Model Mapping' })).toHaveFocus()
+  await user.paste('{"custom-model":["first",null]}')
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+
+  expect(
+    (await screen.findAllByText('Invalid model mapping')).length
+  ).toBeGreaterThan(0)
+  expect(screen.getByRole('button', { name: 'Update Channel' })).toBeVisible()
+  expect(put).not.toHaveBeenCalled()
+})
+
 test('model mapping help opens on click, stays open after pointer exit, and closes without dismissing the channel', async () => {
   const user = userEvent.setup()
   render(<ConfigurationHarness currentRow={editingChannel} />)
@@ -2747,6 +2821,79 @@ test('a fetched upstream model can be given a request name from its own row', as
   expect(
     screen.getByRole('combobox', { name: 'Upstream Model Name' })
   ).toHaveValue('upstream-model')
+})
+
+test.each([
+  {
+    name: 'preserves the callable alias when a scalar becomes candidates',
+    initial: { alias: 'upstream-model' },
+    models: 'custom-model,alias,up2',
+    edited: { alias: ['upstream-model', 'up2'] },
+    expectedModels: 'custom-model,alias',
+    reopen: false,
+  },
+  {
+    name: 'restores hidden candidates when a preexisting array is removed after reopening',
+    initial: { alias: ['upstream-model', 'up2'] },
+    models: 'custom-model,alias',
+    edited: {},
+    expectedModels: 'custom-model,upstream-model,up2',
+    reopen: true,
+  },
+])('redirect sync candidate mappings $name', async (mapping) => {
+  useWideScreen()
+  editingChannel = {
+    ...editingChannel,
+    models: mapping.models,
+    model_mapping: JSON.stringify(mapping.initial),
+  }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  if (mapping.reopen) {
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('button', { name: 'Update Channel' })
+      ).not.toBeInTheDocument()
+    )
+    await user.click(screen.getByRole('button', { name: 'Open channel' }))
+    await screen.findByDisplayValue('Existing channel')
+  }
+  await user.click(screen.getByRole('button', { name: 'Fetch from Upstream' }))
+  await user.click(
+    await screen.findByRole('button', { name: 'Redirect panel' })
+  )
+  const panel = within(
+    await screen.findByRole('complementary', { name: 'Model redirects' })
+  )
+  await user.click(panel.getByRole('tab', { name: 'JSON' }))
+  const field = panel.getByRole('textbox', { name: 'Model Mapping' })
+  await user.clear(field)
+  await user.paste(JSON.stringify(mapping.edited))
+  await user.click(screen.getByRole('tab', { name: /Connection & Models/ }))
+
+  const picker = within(screen.getByRole('group', { name: 'Models' }))
+  for (const model of mapping.expectedModels.split(',')) {
+    await waitFor(() =>
+      expect(picker.getByRole('button', { name: model })).toBeVisible()
+    )
+  }
+  for (const model of mapping.models
+    .split(',')
+    .filter((model) => !mapping.expectedModels.split(',').includes(model))) {
+    expect(
+      picker.queryByRole('button', { name: model })
+    ).not.toBeInTheDocument()
+  }
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const payload = put.mock.calls[0]?.[1] as Channel
+  expect(payload.models).toBe(mapping.expectedModels)
+  expect(JSON.parse(payload.model_mapping || '{}')).toEqual(mapping.edited)
 })
 
 test('on wide screens redirecting a fetched model opens the floating panel beside the drawer and syncs the model list as the alias is typed', async () => {

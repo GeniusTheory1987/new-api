@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createInstance } from 'i18next'
 import { I18nextProvider } from 'react-i18next'
@@ -27,18 +27,129 @@ import zh from '@/i18n/locales/zh.json'
 
 import { ModelMappingEditor } from '../model-mapping-editor'
 
-test('external mapping changes update the editor without emitting an edit', () => {
+test('candidate arrays open in JSON mode and cannot be destructively converted to visual rows', async () => {
+  const onChange = vi.fn()
+  const value = '{"a":["x","","x","y"]}'
+  render(
+    <ModelMappingEditor
+      value={value}
+      onChange={onChange}
+      onBatchAdd={vi.fn()}
+    />
+  )
+  expect(screen.getByRole('tab', { name: 'JSON' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
+  expect(screen.getByRole('textbox', { name: 'Model Mapping' })).toHaveValue(
+    value
+  )
+  expect(screen.getByRole('tab', { name: 'Visual' })).toHaveAttribute(
+    'aria-disabled',
+    'true'
+  )
+  expect(screen.getByRole('button', { name: 'Batch Add' })).toBeEnabled()
+  expect(onChange).not.toHaveBeenCalled()
+})
+
+test('clearing candidate JSON keeps the editor focused in JSON mode for a replacement', async () => {
+  const user = userEvent.setup()
+  const onChange = vi.fn()
+  const onCommit = vi.fn()
+  render(
+    <>
+      <ModelMappingEditor
+        value='{"alias":["first","second","first"]}'
+        onChange={onChange}
+        onCommit={onCommit}
+      />
+      <button type='button'>Save mapping</button>
+    </>
+  )
+  const field = screen.getByRole('textbox', { name: 'Model Mapping' })
+
+  await user.clear(field)
+  expect(screen.getByRole('tab', { name: 'JSON' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
+  expect(field).toHaveFocus()
+  const replacement = '{"alias":["second","first","second"]}'
+  await user.paste(replacement)
+  expect(field).toHaveValue(replacement)
+  expect(onChange).toHaveBeenLastCalledWith(replacement)
+  await user.click(screen.getByRole('button', { name: 'Save mapping' }))
+  expect(onCommit).toHaveBeenLastCalledWith(replacement)
+})
+
+test('rapid external candidate replacements display and commit the latest value before an animation frame', () => {
+  vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(1)
+  vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => undefined)
+  const onChange = vi.fn()
+  const onCommit = vi.fn()
+  const view = render(
+    <ModelMappingEditor
+      value='{"alias":["first","second"]}'
+      onChange={onChange}
+      onCommit={onCommit}
+    />
+  )
+  view.rerender(
+    <ModelMappingEditor
+      value='{"alias":["second","first"]}'
+      onChange={onChange}
+      onCommit={onCommit}
+    />
+  )
+  const latest = '{"alias":["third","third"],"legacy":"upstream"}'
+  view.rerender(
+    <ModelMappingEditor
+      value={latest}
+      onChange={onChange}
+      onCommit={onCommit}
+    />
+  )
+
+  const field = screen.getByRole('textbox', { name: 'Model Mapping' })
+  fireEvent.keyDown(field, { key: 'Enter' })
+  expect(onCommit).toHaveBeenLastCalledWith(latest)
+  expect(field).toHaveValue(latest)
+  expect(onChange).not.toHaveBeenCalled()
+})
+
+test('an external array replacing visual rows cannot be overwritten by an immediate JSON mode switch', () => {
+  vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(1)
+  vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => undefined)
+  const onChange = vi.fn()
+  const view = render(
+    <ModelMappingEditor value='{"alias":"old"}' onChange={onChange} />
+  )
+  const replacement = '{"alias":["first","second"],"legacy":"old"}'
+  view.rerender(<ModelMappingEditor value={replacement} onChange={onChange} />)
+
+  fireEvent.click(screen.getByRole('tab', { name: 'JSON' }))
+  expect(screen.getByRole('textbox', { name: 'Model Mapping' })).toHaveValue(
+    replacement
+  )
+  expect(screen.getByRole('tab', { name: 'Visual' })).toHaveAttribute(
+    'aria-disabled',
+    'true'
+  )
+  expect(onChange).not.toHaveBeenCalled()
+})
+
+test('external mapping changes update the editor without emitting an edit', async () => {
   const onChange = vi.fn()
   const view = render(
     <ModelMappingEditor value='{"client-a":"upstream-a"}' onChange={onChange} />
   )
-  expect(screen.getByDisplayValue('client-a')).toBeVisible()
+  expect(await screen.findByDisplayValue('client-a')).toBeVisible()
   expect(screen.getByDisplayValue('upstream-a')).toBeVisible()
 
   view.rerender(
     <ModelMappingEditor value='{"client-b":"upstream-b"}' onChange={onChange} />
   )
-  expect(screen.getByDisplayValue('client-b')).toBeVisible()
+  expect(await screen.findByDisplayValue('client-b')).toBeVisible()
   expect(screen.getByDisplayValue('upstream-b')).toBeVisible()
   expect(screen.queryByDisplayValue('client-a')).not.toBeInTheDocument()
   expect(onChange).not.toHaveBeenCalled()
@@ -126,7 +237,7 @@ test('the row filter appears from six mappings and narrows the visible rows by e
   const six = JSON.stringify({ ...JSON.parse(five), 'beta-6': 'up-6' })
   view.rerender(<ModelMappingEditor value={six} onChange={vi.fn()} />)
   await user.type(
-    screen.getByRole('textbox', { name: 'Filter mappings' }),
+    await screen.findByRole('textbox', { name: 'Filter mappings' }),
     'beta'
   )
   expect(
