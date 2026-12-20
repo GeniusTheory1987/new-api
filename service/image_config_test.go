@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"image"
 	"image/gif"
@@ -58,6 +59,35 @@ func TestImageConfigJPEGMetadataMarkers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, decode := range []func([]byte) (image.Config, string, error){decodeImageConfig, func(b []byte) (image.Config, string, error) { return getImageConfig(bytes.NewReader(b)) }} {
 				config, format, err := decode(tc.data)
+				require.NoError(t, err)
+				assert.Equal(t, "jpeg", format)
+				assert.Equal(t, 1024, config.Width)
+				assert.Equal(t, 512, config.Height)
+			}
+		})
+	}
+}
+
+func TestImageConfigJPEGScanSampling(t *testing.T) {
+	data, err := hex.DecodeString("ffd8ffc20011080200040003014200022101031101ffda0008010100000000")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name  string
+		data  []byte
+		valid bool
+	}{
+		{"single component exact review fixture", data, true},
+		{"two components ten blocks", append(bytes.Clone(data[:21]), []byte{0xff, 0xda, 0, 10, 2, 1, 0, 2, 0, 0, 0, 0}...), true},
+		{"interleaved eleven blocks", jpegConfigFixture(0xc2, 0x42, 0x21, 0x11), false},
+		{"unknown scan component", append(bytes.Clone(data[:21]), []byte{0xff, 0xda, 0, 8, 1, 4, 0, 0, 0, 0}...), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, decode := range []func([]byte) (image.Config, string, error){decodeImageConfig, func(b []byte) (image.Config, string, error) { return getImageConfig(bytes.NewReader(b)) }} {
+				config, format, err := decode(tc.data)
+				if !tc.valid {
+					assert.Error(t, err)
+					continue
+				}
 				require.NoError(t, err)
 				assert.Equal(t, "jpeg", format)
 				assert.Equal(t, 1024, config.Width)

@@ -19,8 +19,8 @@ func decodeJPEGConfig(data []byte, decodeErr error) (image.Config, error) {
 	if len(data) < 2 || data[0] != 0xff || data[1] != 0xd8 {
 		return image.Config{}, decodeErr
 	}
-	var corrected []byte
-	var sofStart, sofEnd int
+	var corrected, originalSOF []byte
+	var sofStart, sofEnd, frameBlocks int
 	jfif := false
 	for offset := 2; offset < len(data); {
 		if data[offset] != 0xff {
@@ -59,14 +59,40 @@ func decodeJPEGConfig(data []byte, decodeErr error) (image.Config, error) {
 				return image.Config{}, err
 			}
 			sofStart, sofEnd = start, end
+			originalSOF = segment
+			for i := range 3 {
+				hv := segment[7+3*i]
+				frameBlocks += int(hv>>4) * int(hv&15)
+			}
 		case 0xda:
 			// Unlike stdlib config-only decoding, require the necessary scan header
 			// to be present; entropy-coded pixels need not be present.
 			if corrected == nil || len(segment) < 6 || int(segment[0]) < 1 || int(segment[0]) > 3 || len(segment) != 4+2*int(segment[0]) {
 				return image.Config{}, decodeErr
 			}
+			blocks := 0
+			var seen [3]bool
+			for i := range int(segment[0]) {
+				component := -1
+				for j := range 3 {
+					if segment[1+2*i] == originalSOF[6+3*j] {
+						component = j
+						break
+					}
+				}
+				if component < 0 || seen[component] {
+					return image.Config{}, decodeErr
+				}
+				seen[component] = true
+				hv := originalSOF[7+3*component]
+				blocks += int(hv>>4) * int(hv&15)
+			}
+			// JPEG A.2: single-component scans use one block per MCU.
+			if segment[0] > 1 && blocks > 10 {
+				return image.Config{}, decodeErr
+			}
 		}
-		if corrected != nil && (jfif || marker == 0xda) {
+		if corrected != nil && ((jfif && frameBlocks <= 10) || marker == 0xda) {
 			return jpeg.DecodeConfig(io.MultiReader(bytes.NewReader(data[:sofStart]), bytes.NewReader(corrected), bytes.NewReader(data[sofEnd:])))
 		}
 		offset = end
@@ -76,23 +102,22 @@ func decodeJPEGConfig(data []byte, decodeErr error) (image.Config, error) {
 
 // jpegChromaSOF preserves stdlib's other supported sampling restrictions.
 // JPEG B.2.2 bounds each sampling factor to 1..4 and an interleaved MCU to
-// ten blocks. Only the Cr-equals-Cb assumption is relaxed here.
+// ten blocks (checked against SOS components above). Only the Cr-equals-Cb
+// assumption is relaxed here.
 func jpegChromaSOF(sof []byte) ([]byte, error) {
 	invalid := jpeg.FormatError("invalid JPEG chroma metadata")
 	if len(sof) != 15 || sof[0] != 8 || sof[5] != 3 || (sof[1] == 0 && sof[2] == 0) || (sof[3] == 0 && sof[4] == 0) {
 		return nil, invalid
 	}
 	var h, v [3]int
-	blocks := 0
 	for i := range 3 {
 		hv := sof[7+3*i]
 		h[i], v[i] = int(hv>>4), int(hv&15)
 		if h[i] < 1 || h[i] > 4 || v[i] < 1 || v[i] > 4 || h[i] == 3 || v[i] == 3 {
 			return nil, invalid
 		}
-		blocks += h[i] * v[i]
 	}
-	if blocks > 10 || v[0] == 4 || h[0]%h[1] != 0 || v[0]%v[1] != 0 || h[0]%h[2] != 0 || v[0]%v[2] != 0 || sof[10] == sof[13] {
+	if v[0] == 4 || h[0]%h[1] != 0 || v[0]%v[1] != 0 || h[0]%h[2] != 0 || v[0]%v[2] != 0 || sof[10] == sof[13] {
 		return nil, invalid
 	}
 	corrected := bytes.Clone(sof)
